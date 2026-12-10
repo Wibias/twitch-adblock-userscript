@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch Adblock Userscript
 // @namespace    https://github.com/0rpi/twitch-adblock-userscript
-// @version      37.6.1
+// @version      37.6.2
 // @description  Blocks Twitch ads (fork of vaft from pixeltris/TwitchAdSolutions) with a 360p/Source ad fallback toggle and auto 1440p60/1080p60 quality (toggleable)
 // @author       0rpi, pixeltris/TwitchAdSolutions contributors, VideoAdBlockForTwitch contributors (https://github.com/cleanlock/VideoAdBlockForTwitch#credits)
 // @license      MIT
@@ -1119,7 +1119,10 @@
         try {
             const target = pickPreferredPlayerQuality(player.getQualities());
             if (!target) return false;
-            if (typeof player.getQuality === 'function' && player.getQuality() === target) return true;
+            const current = player.getQuality?.();
+            if (current === target ||
+                (current?.group && current.group === target.group) ||
+                (!current?.group && current?.name && current.name === target.name)) return true;
             player.setQuality(target, true);
             return true;
         } catch (error) {
@@ -1513,7 +1516,7 @@
     };
     window.vaftStatus = () => {
         return {
-            version: '37.6.1',
+            version: '37.6.2',
             workerCount: twitchWorkers.size,
             backupMode: BackupPlayerTypes.includes('autoplay') ? '360p' : 'source',
             autoQuality: getAutoQualityMode(),
@@ -1601,10 +1604,6 @@
 
   setInterval(ensureAdModeButtons, 1000);
 
-  try {
-    if (isAutoQualityOn()) localStorage.setItem('video-quality', JSON.stringify({ default: 'chunked' }));
-  } catch {}
-
   let busy = false;
   setInterval(async () => {
     if (typeof window.vaftIsDocumentHidden === 'function' && window.vaftIsDocumentHidden()) return;
@@ -1613,7 +1612,7 @@
     if (busy || !v) return;
     if (location.href !== lastUrl) { lastUrl = location.href; done = false; }
     if (q('.adblock-overlay')?.style.display === 'block') { done = false; return; }
-    if (done || v.readyState < 2 || v.videoHeight >= 1080) return;
+    if (done || v.readyState < 2) return;
     busy = true;
     try {
       done = await setQuality();

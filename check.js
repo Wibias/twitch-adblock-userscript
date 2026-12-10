@@ -107,12 +107,14 @@ assert(src.includes("if (!isAutoQualityOn()) return;"), 'auto-quality guard miss
 // Version header present and bumped for this change set.
 const versionMatch = src.match(/\/\/ @version\s+(\d+\.\d+\.\d+)/);
 assert(versionMatch, '@version header missing');
-assert(versionMatch[1] === '37.6.1', `expected @version 37.6.1, got ${versionMatch[1]}`);
+assert(/^[0-9]+\.[0-9]+\.[0-9]+$/.test(versionMatch[1]), 'invalid @version');
+assert(src.includes("version: '" + versionMatch[1] + "'"), 'diagnostic version differs from metadata');
 
 (async () => {
     await require('./check-csai.js').runCsaiChecks(src);
     require('./check-video-resilience.js').runVideoResilienceChecks(src);
     require('./check-hardening.js').runHardeningChecks(src);
+    await require('./check-quality.js').runQualityChecks(src);
     console.log('OK');
 })().catch((error) => {
     console.error(error);
