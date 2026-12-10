@@ -321,3 +321,7 @@ License: [MIT](LICENSE)
 ### Native tab visibility (compatibility option)
 
 By default, the existing background visibility compatibility mode is kept. To leave Twitch's native visibility events and properties intact, run `localStorage.setItem('vaftNativeVisibility', 'on')` in the Twitch tab and reload. Remove that key and reload to restore the previous mode. The script's buffering monitor skips recovery while the actual tab is hidden in either mode.
+
+### Local diagnostics
+
+Open **Diagnostics** beside the player controls for a short playback summary. Copying is opt-in. The summary contains only the script version, a worker count, playback flags and current modes; it excludes URLs, account/channel names and request headers. No telemetry is sent.

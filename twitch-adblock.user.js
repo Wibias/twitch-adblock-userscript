@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch Adblock Userscript
 // @namespace    https://github.com/0rpi/twitch-adblock-userscript
-// @version      37.6.3
+// @version      37.6.4
 // @description  Blocks Twitch ads (fork of vaft from pixeltris/TwitchAdSolutions) with a 360p/Source ad fallback toggle and auto 1440p60/1080p60 quality (toggleable)
 // @author       0rpi, pixeltris/TwitchAdSolutions contributors, VideoAdBlockForTwitch contributors (https://github.com/cleanlock/VideoAdBlockForTwitch#credits)
 // @license      MIT
@@ -1552,7 +1552,7 @@
     };
     window.vaftStatus = () => {
         return {
-            version: '37.6.3',
+            version: '37.6.4',
             workerCount: twitchWorkers.size,
             backupMode: BackupPlayerTypes.includes('autoplay') ? '360p' : 'source',
             autoQuality: getAutoQualityMode(),
@@ -1573,7 +1573,7 @@
 
 (() => {
   if (window.self !== window.top || typeof window.setAdBackupMode !== 'function') return;
-  document.addEventListener('DOMContentLoaded', () => document.head.insertAdjacentHTML('beforeend', '<style>.player-adblock-notice,[data-a-target="video-ad-label"],div:has(> [data-a-target="video-ad-label"]),[data-a-target="video-ad-countdown"],[data-test-selector="ad-banner-default-text"]{display:none!important}#vaft-ad-mode{display:inline-flex;align-items:center;gap:2px;margin-right:8px;font-size:12px;font-weight:600}#vaft-ad-mode span{margin-right:4px;color:var(--color-text-alt-2,#adadb8)}#vaft-ad-mode button{padding:3px 8px;border:0;border-radius:4px;cursor:pointer;background:var(--color-background-button-secondary-default,#2f2f35);color:var(--color-text-button-secondary,#efeff1)}#vaft-ad-mode button[aria-pressed="true"]{background:var(--color-background-button-primary-default,#9147ff);color:var(--color-text-button-primary,#fff)}#vaft-ad-mode .vaft-sep{margin:0 6px;opacity:.5}</style>'));
+  document.addEventListener('DOMContentLoaded', () => document.head.insertAdjacentHTML('beforeend', '<style>.player-adblock-notice,[data-a-target="video-ad-label"],div:has(> [data-a-target="video-ad-label"]),[data-a-target="video-ad-countdown"],[data-test-selector="ad-banner-default-text"]{display:none!important}#vaft-ad-mode{display:inline-flex;align-items:center;gap:2px;margin-right:8px;font-size:12px;font-weight:600}#vaft-ad-mode span{margin-right:4px;color:var(--color-text-alt-2,#adadb8)}#vaft-ad-mode button{padding:3px 8px;border:0;border-radius:4px;cursor:pointer;background:var(--color-background-button-secondary-default,#2f2f35);color:var(--color-text-button-secondary,#efeff1)}#vaft-ad-mode button[aria-pressed="true"]{background:var(--color-background-button-primary-default,#9147ff);color:var(--color-text-button-primary,#fff)}#vaft-ad-mode .vaft-sep{margin:0 6px;opacity:.5}#vaft-ad-mode .vaft-diagnostics{position:relative;margin-inline-start:6px}#vaft-ad-mode .vaft-diagnostics summary{cursor:pointer}#vaft-ad-mode .vaft-diagnostics-body{position:absolute;z-index:9;inset-inline-end:0;width:min(22rem,85vw);padding:10px;background:var(--color-background-base,#18181b);color:var(--color-text-base,#efeff1);border:1px solid var(--color-border-base,#53535f)}#vaft-ad-mode .vaft-diagnostics textarea{box-sizing:border-box;width:100%;margin-bottom:6px;background:inherit;color:inherit}#vaft-ad-mode .vaft-diagnostics small{margin-inline-start:6px}</style>'));
   let lastUrl = '';
   let done = false;
 
@@ -1599,6 +1599,57 @@
     box.querySelectorAll('button[data-kind="quality"]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === qMode)));
   }
 
+  function mountDiagnostics(box) {
+    if (typeof window.vaftStatus !== 'function') return;
+    const details = document.createElement('details');
+    details.className = 'vaft-diagnostics';
+    const summary = document.createElement('summary');
+    summary.textContent = navigator.language.startsWith('fr') ? 'Diagnostic' : 'Diagnostics';
+    const panel = document.createElement('div');
+    panel.className = 'vaft-diagnostics-body';
+
+    const output = document.createElement('textarea');
+    output.readOnly = true;
+    output.rows = 7;
+    output.setAttribute('aria-label', 'Playback diagnostics');
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.textContent = 'Copy diagnostics';
+    const status = document.createElement('small');
+    status.setAttribute('role', 'status');
+    function refresh() {
+      const current = window.vaftStatus();
+      const workerCount = Number.isSafeInteger(current.workerCount) && current.workerCount >= 0 ? current.workerCount : 0;
+      const active = Number.isFinite(current.lastUpdate);
+      const activity = current.strippingSegments === true ? 'segment filtering'
+        : current.showingAd === true ? 'ad break' : active ? 'no reported ad break' : 'waiting for player report';
+      output.value = [
+        'Twitch Adblock ' + (/^\d+\.\d+\.\d+$/.test(current.version) ? current.version : 'unknown'),
+        'Twitch workers seen: ' + workerCount,
+        'Player activity: ' + activity,
+        'Backup mode: ' + (current.backupMode === 'source' ? 'Source' : '360p'),
+        'Fallback reported: ' + (Boolean(current.backupPlayerType) ? 'yes' : 'no'),
+        'Auto quality: ' + (current.autoQuality === 'off' ? 'off' : 'on'),
+        'CSAI blocking: ' + (current.blockCsaiAdRequests === true ? 'on' : 'off'),
+      ].join('\n');
+    }
+    details.addEventListener('toggle', () => { if (details.open) refresh(); });
+    copy.addEventListener('click', async () => {
+      refresh();
+      try {
+        await navigator.clipboard.writeText(output.value);
+        status.textContent = 'Copied.';
+      } catch {
+        output.focus();
+        output.select();
+        status.textContent = 'Copy the selected text.';
+      }
+    });
+    panel.append(output, copy, status);
+    details.append(summary, panel);
+    box.append(details);
+  }
+
   function ensureAdModeButtons() {
     if (typeof window.vaftIsDocumentHidden === 'function' && window.vaftIsDocumentHidden()) return;
     const share = q('[data-a-target="share-button"]');
@@ -1615,7 +1666,7 @@
       + `<button type="button" data-kind="quality" data-mode="on" title="${fr ? 'Qualité auto 1080p60 activée' : 'Auto 1080p60 quality on'}">Auto</button>`
       + `<button type="button" data-kind="quality" data-mode="off" title="${fr ? 'Qualité auto désactivée : ne touche pas à ton réglage' : 'Auto quality off: leaves your setting alone'}">Off</button>`;
     box.addEventListener('click', e => {
-      const btn = e.target.closest('button');
+      const btn = e.target.closest('button[data-kind]');
       if (!btn) return;
       if (btn.dataset.kind === 'ad') {
         window.setAdBackupMode?.(btn.dataset.mode);
@@ -1626,6 +1677,7 @@
       }
       renderModes(box);
     });
+    mountDiagnostics(box);
     share.before(box);
     renderModes(box);
   }
