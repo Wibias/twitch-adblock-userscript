@@ -58,6 +58,19 @@ for (const name of engines) {
         await page.waitForFunction(() => window.fixtureCalls.length === 2);
         await page.locator('#vaft-ad-mode').waitFor();
         assert.deepEqual(await page.evaluate(() => window.fixtureCalls), ['1440p60', '1440p60']);
+        await page.evaluate(() => {
+            window.vaftStatus = () => ({
+                version: '37.6.4', workerCount: 2, showingAd: true, lastUpdate: 1,
+                backupMode: 'source', backupPlayerType: 'fixture-private-value',
+                authorization: 'private-test-token', channel: 'private-test-channel',
+                url: 'https://example.test/private',
+            });
+        });
+        await page.locator('#vaft-ad-mode details summary').click();
+        await page.waitForFunction(() => document.querySelector('#vaft-ad-mode textarea')?.value.includes('Twitch workers seen: 2'));
+        const report = await page.locator('#vaft-ad-mode textarea').inputValue();
+        assert.match(report, /Player activity: ad break/);
+        assert.doesNotMatch(report, /private|https?:|token/);
         assert.deepEqual(errors, []);
         console.log(name + ': quality, native visibility, and channel/player replacement passed');
     } finally {
