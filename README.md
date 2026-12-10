@@ -317,3 +317,7 @@ The archived upstream remains the baseline and primary provenance source. Credit
 Credits: [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) and [VideoAdBlockForTwitch](https://github.com/cleanlock/VideoAdBlockForTwitch#credits).
 
 License: [MIT](LICENSE)
+
+### Native tab visibility (compatibility option)
+
+By default, the existing background visibility compatibility mode is kept. To leave Twitch's native visibility events and properties intact, run `localStorage.setItem('vaftNativeVisibility', 'on')` in the Twitch tab and reload. Remove that key and reload to restore the previous mode. The script's buffering monitor skips recovery while the actual tab is hidden in either mode.
