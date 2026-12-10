@@ -12,6 +12,10 @@ This maintained version keeps the original HLS interception approach, ports prov
 
 Updates are delivered through the userscript `@version` metadata.
 
+Existing installations keep their current automatic update feed. For a version-pinned install or rollback, download the userscript asset from the desired [published GitHub release](https://github.com/Wibias/twitch-adblock-userscript/releases), when available. Do not install two copies. Reinstalling an older asset does not pin the automatic update feed; turn off updates for that copy if you intend to stay on an older version.
+
+Maintainers can run **Prepare draft release** on `main` after its checks pass. The workflow derives the version from the userscript, runs the checks again and attaches the exact file to a draft. Review its notes and publish the draft manually.
+
 > The internal `ourTwitchAdSolutionsVersion=24` guard prevents multiple incompatible VAFT copies from running at the same time. It is not the public release version.
 
 ## Features
