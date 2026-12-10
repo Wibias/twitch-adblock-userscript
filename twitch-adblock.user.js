@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch Adblock Userscript
 // @namespace    https://github.com/0rpi/twitch-adblock-userscript
-// @version      37.6.2
+// @version      37.6.3
 // @description  Blocks Twitch ads (fork of vaft from pixeltris/TwitchAdSolutions) with a 360p/Source ad fallback toggle and auto 1440p60/1080p60 quality (toggleable)
 // @author       0rpi, pixeltris/TwitchAdSolutions contributors, VideoAdBlockForTwitch contributors (https://github.com/cleanlock/VideoAdBlockForTwitch#credits)
 // @license      MIT
@@ -315,25 +315,32 @@
                     }
                 }
                 twitchWorkers.add(this);
+                const workerLifetime = new AbortController();
+                const retireWorker = () => {
+                    twitchWorkers.delete(this);
+                    workerLifetime.abort();
+                };
                 const realTerminate = this.terminate.bind(this);
                 this.terminate = () => {
-                    twitchWorkers.delete(this);
+                    retireWorker();
                     realTerminate();
                 };
+                this.addEventListener('error', retireWorker, {once: true});
                 this.addEventListener('message', (e) => {
-                    if (e.data.key == 'UpdateAdBlockBanner') {
+                    if (e.data?.key === 'UpdateAdBlockBanner') {
                         updateVaftRuntimeStatus(e.data.runtimeStatus);
                         updateAdblockBanner(e.data);
-                    } else if (e.data.key == 'PauseResumePlayer') {
+                    } else if (e.data?.key === 'PauseResumePlayer') {
                         doTwitchPlayerTask(true, false);
-                    } else if (e.data.key == 'ReloadPlayer') {
+                    } else if (e.data?.key === 'ReloadPlayer') {
                         doTwitchPlayerTask(false, true);
                     }
                 });
                 this.addEventListener('message', async event => {
-                    if (event.data.key == 'FetchRequest') {
+                    if (event.data?.key === 'FetchRequest' && !workerLifetime.signal.aborted) {
                         const fetchRequest = event.data.value;
-                        const responseData = await handleWorkerFetchRequest(fetchRequest);
+                        const responseData = await handleWorkerFetchRequest(fetchRequest, workerLifetime.signal);
+                        if (workerLifetime.signal.aborted) return;
                         this.postMessage({
                             key: 'FetchResponse',
                             value: responseData
@@ -955,6 +962,10 @@
         }
     }
     function monitorPlayerBuffering() {
+        if (isDocumentActuallyHidden()) {
+            setTimeout(monitorPlayerBuffering, PlayerBufferingDelay);
+            return;
+        }
         hideStandaloneTwitchVideoAds();
         if (playerForMonitoringBuffering) {
             try {
@@ -1212,9 +1223,26 @@
             }
         });
     }
-    async function handleWorkerFetchRequest(fetchRequest) {
+    async function handleWorkerFetchRequest(fetchRequest, lifetimeSignal) {
         try {
-            const response = await window.realFetch(fetchRequest.url, fetchRequest.options);
+            const {url, options} = fetchRequest ?? {};
+            if (url !== 'https://gql.twitch.tv/gql' || options?.method !== 'POST' ||
+                typeof options.body !== 'string' || options.body.length > 8192 ||
+                JSON.parse(options.body)?.operationName !== 'PlaybackAccessToken') {
+                return {id: fetchRequest?.id, error: 'Unsupported worker request'};
+            }
+            const supplied = new Headers(options.headers);
+            const headers = new Headers();
+            for (const name of ['Client-ID', 'X-Device-Id', 'Authorization', 'Client-Integrity',
+                'Client-Version', 'Client-Session-Id']) {
+                const value = supplied.get(name);
+                if (value && value !== 'undefined') headers.set(name, value);
+            }
+            const deadline = AbortSignal.timeout(WorkerFetchTimeoutMs);
+            const signal = lifetimeSignal ? AbortSignal.any([lifetimeSignal, deadline]) : deadline;
+            const response = await window.realFetch(url, {
+                method: 'POST', body: options.body, headers, signal, redirect: 'error', credentials: 'omit'
+            });
             const responseBody = await response.text();
             return {
                 id: fetchRequest.id,
@@ -1225,8 +1253,8 @@
             };
         } catch (error) {
             return {
-                id: fetchRequest.id,
-                error: error.message
+                id: fetchRequest?.id,
+                error: 'Worker request failed'
             };
         }
     }
@@ -1343,20 +1371,26 @@
         };
     }
     function onContentLoaded() {
+        let forceVisible = true;
         try {
-            Object.defineProperty(document, 'visibilityState', {
-                get() {
-                    return 'visible';
-                }
-            });
+            forceVisible = localStorage.getItem('vaftNativeVisibility') !== 'on';
         } catch {}
-        try {
-            Object.defineProperty(document, 'hidden', {
-                get() {
-                    return false;
-                }
-            });
-        } catch {}
+        if (forceVisible) {
+            try {
+                Object.defineProperty(document, 'visibilityState', {
+                    get() {
+                        return 'visible';
+                    }
+                });
+            } catch {}
+            try {
+                Object.defineProperty(document, 'hidden', {
+                    get() {
+                        return false;
+                    }
+                });
+            } catch {}
+        }
         const block = e => {
             e.preventDefault();
             e.stopPropagation();
@@ -1395,27 +1429,29 @@
                     }, 3000);
                 }
             }
-            block(e);
+            if (forceVisible) block(e);
         };
         document.addEventListener('visibilitychange', visibilityChange, true);
-        document.addEventListener('webkitvisibilitychange', visibilityChange, true);
-        document.addEventListener('mozvisibilitychange', visibilityChange, true);
-        document.addEventListener('hasFocus', block, true);
-        try {
-            if (/Firefox/.test(navigator.userAgent)) {
-                Object.defineProperty(document, 'mozHidden', {
-                    get() {
-                        return false;
-                    }
-                });
-            } else {
-                Object.defineProperty(document, 'webkitHidden', {
-                    get() {
-                        return false;
-                    }
-                });
-            }
-        } catch {}
+        if (forceVisible) {
+            document.addEventListener('webkitvisibilitychange', visibilityChange, true);
+            document.addEventListener('mozvisibilitychange', visibilityChange, true);
+            document.addEventListener('hasFocus', block, true);
+            try {
+                if (/Firefox/.test(navigator.userAgent)) {
+                    Object.defineProperty(document, 'mozHidden', {
+                        get() {
+                            return false;
+                        }
+                    });
+                } else {
+                    Object.defineProperty(document, 'webkitHidden', {
+                        get() {
+                            return false;
+                        }
+                    });
+                }
+            } catch {}
+        }
         try {
             const keysToCache = [
                 'video-quality',
@@ -1516,7 +1552,7 @@
     };
     window.vaftStatus = () => {
         return {
-            version: '37.6.2',
+            version: '37.6.3',
             workerCount: twitchWorkers.size,
             backupMode: BackupPlayerTypes.includes('autoplay') ? '360p' : 'source',
             autoQuality: getAutoQualityMode(),

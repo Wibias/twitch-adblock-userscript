@@ -115,6 +115,7 @@ assert(src.includes("version: '" + versionMatch[1] + "'"), 'diagnostic version d
     require('./check-video-resilience.js').runVideoResilienceChecks(src);
     require('./check-hardening.js').runHardeningChecks(src);
     await require('./check-quality.js').runQualityChecks(src);
+    await require('./check-worker-bridge.js').runWorkerBridgeChecks(src);
     console.log('OK');
 })().catch((error) => {
     console.error(error);
