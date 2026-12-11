@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Twitch Adblock Userscript
 // @namespace    https://github.com/0rpi/twitch-adblock-userscript
-// @version      37.6.4
+// @version      37.6.5
 // @description  Blocks Twitch ads (fork of vaft from pixeltris/TwitchAdSolutions) with a 360p/Source ad fallback toggle and auto 1440p60/1080p60 quality (toggleable)
-// @author       0rpi, pixeltris/TwitchAdSolutions contributors, VideoAdBlockForTwitch contributors (https://github.com/cleanlock/VideoAdBlockForTwitch#credits)
+// @author       Wibias
 // @license      MIT
 // @homepageURL  https://github.com/Wibias/twitch-adblock-userscript
 // @supportURL   https://github.com/Wibias/twitch-adblock-userscript/issues
@@ -14,6 +14,36 @@
 // @inject-into  page
 // @grant        none
 // ==/UserScript==
+/*
+ * Current maintainer: Wibias (https://github.com/Wibias/twitch-adblock-userscript)
+ * Based on work by 0rpi, pixeltris/TwitchAdSolutions contributors, and
+ * VideoAdBlockForTwitch contributors (https://github.com/cleanlock/VideoAdBlockForTwitch#credits).
+ * Upstream: https://github.com/pixeltris/TwitchAdSolutions
+ * Original userscript: https://github.com/0rpi/twitch-adblock-userscript
+ *
+ * MIT License
+ *
+ * Copyright (c) 2020-present TwitchAdSolutions Contributors
+ * Copyright (c) 2026 0rpi
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
 (function() {
     'use strict';
     // Versioning note: @version above (37.x) is the public release number used by
@@ -1552,7 +1582,7 @@
     };
     window.vaftStatus = () => {
         return {
-            version: '37.6.4',
+            version: '37.6.5',
             workerCount: twitchWorkers.size,
             backupMode: BackupPlayerTypes.includes('autoplay') ? '360p' : 'source',
             autoQuality: getAutoQualityMode(),

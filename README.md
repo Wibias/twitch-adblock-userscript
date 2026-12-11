@@ -68,7 +68,7 @@ When enabled, VAFT prefers:
 1440p60 > 1080p60 > 1440p > 1080p
 ```
 
-It only intervenes when the current player video is below 1080p. Temporary UI failures are retried instead of permanently marking the attempt as complete.
+When enabled, the script can select 1440p60 even if playback is already at 1080p, if that tier is offered by the player. Automatic selection does not overwrite the saved Twitch quality preference. Temporary failures are retried.
 
 Console API:
 
@@ -308,7 +308,7 @@ pixeltris/TwitchAdSolutions vaft 37.0.0 (archived)
         -> Wibias/twitch-adblock-userscript reliability and diagnostics work
 ```
 
-The archived upstream remains the baseline and primary provenance source. Credit is preserved for the original VAFT and VideoAdBlockForTwitch contributors.
+The archived upstream remains the baseline and primary provenance source. Wibias maintains this distribution; credit is preserved for 0rpi, the original VAFT contributors, and VideoAdBlockForTwitch contributors. The distributed userscript includes the original MIT copyright and license notices.
 
 ## Limits
 
@@ -318,7 +318,7 @@ The archived upstream remains the baseline and primary provenance source. Credit
 - Twitch changes its player and delivery stack frequently, so breakage can happen without warning.
 - This project is not affiliated with Twitch.
 
-Credits: [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) and [VideoAdBlockForTwitch](https://github.com/cleanlock/VideoAdBlockForTwitch#credits).
+Credits: [0rpi](https://github.com/0rpi/twitch-adblock-userscript), [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) and [VideoAdBlockForTwitch](https://github.com/cleanlock/VideoAdBlockForTwitch#credits).
 
 License: [MIT](LICENSE)
 
