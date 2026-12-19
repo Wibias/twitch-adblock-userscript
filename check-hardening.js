@@ -81,6 +81,29 @@ function runBehaviorChecks(src) {
     assert.strictEqual(JSON.parse(result.args[1].body).variables.playerType, 'popout');
     assert(hookScope.messages.some(([key, value]) => key === 'UpdateClientVersion' && value === 'v1'));
 
+    const batch = [
+        {operationName: 'PlaybackAccessToken', variables: {playerType: 'site'}},
+        {operationName: 'Other', variables: {playerType: 'picture-by-picture'}},
+    ];
+    const mixed = hookScope.window.fetch('https://gql.twitch.tv/gql?batch=1', {body: JSON.stringify(batch)});
+    assert.deepStrictEqual(JSON.parse(mixed.args[1].body), [JSON.parse(result.args[1].body), batch[1]]);
+    const pip = {operationName: 'PlaybackAccessToken', variables: {playerType: 'picture-by-picture'}};
+    for (const payload of [pip, [pip]]) {
+        const request = hookScope.window.fetch('https://gql.twitch.tv/gql', {body: JSON.stringify(payload)});
+        assert.strictEqual(request.args[1].body, '', 'standalone picture-by-picture stays suppressed');
+    }
+    const pipBatch = [batch[1], pip, {operationName: 'ChannelMetadata'}];
+    const rewritten = hookScope.window.fetch('https://gql.twitch.tv/gql', {body: JSON.stringify(pipBatch)});
+    assert.deepStrictEqual(JSON.parse(rewritten.args[1].body), [batch[1], JSON.parse(result.args[1].body), pipBatch[2]],
+        'replace picture-by-picture tokens in place, preserving batch response indices');
+    const otherInit = {body, headers: {'Client-Version': 'unrelated'}};
+    const other = hookScope.window.fetch('https://example.test/gql', otherInit);
+    assert.strictEqual(other.args[1], otherInit, 'a different endpoint must pass through unchanged');
+    assert(!hookScope.messages.some(([, value]) => value === 'unrelated'));
+    let headerReads = 0;
+    hookScope.window.fetch('/images/emote.png', {get headers() { headerReads++; }});
+    assert.strictEqual(headerReads, 0, 'unrelated requests need no extra header normalization');
+
     assert.doesNotThrow(() => hookScope.window.fetch('https://gql.twitch.tv/gql', {
         headers: {},
         body: 'PlaybackAccessToken{not-json'

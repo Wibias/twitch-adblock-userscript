@@ -67,14 +67,16 @@ function runVideoResilienceChecks(src) {
             getElementsByTagName(name) { return name === 'video' ? videos : []; }
         };
         ${extractFunction(src, 'isStandaloneTwitchAdVideo')}
+        ${extractFunction(src, 'getAttachedPlayerVideo')}
         ${extractFunction(src, 'getPlayerVideoElement')}
         ${extractFunction(src, 'hideStandaloneTwitchVideoAds')}
         return {
             videos,
             getPlayerVideoElement,
             hideStandaloneTwitchVideoAds,
+            hasCachedPlayer() { return Boolean(playerForMonitoringBuffering); },
             setPlayerVideo(video) {
-                playerForMonitoringBuffering = video ? { player: { getHTMLVideoElement: () => video } } : null;
+                playerForMonitoringBuffering = { player: { getHTMLVideoElement: () => video } };
             }
         };
     `);
@@ -100,6 +102,19 @@ function runVideoResilienceChecks(src) {
 
     scope.setPlayerVideo(realVideo);
     assert.strictEqual(scope.getPlayerVideoElement(), realVideo, 'known Twitch player video should win');
+    realVideo.isConnected = false;
+    scope.videos.pop();
+    assert.strictEqual(scope.getPlayerVideoElement(), adVideo, 'a detached player must not mask its replacement');
+    scope.setPlayerVideo(null);
+    assert.strictEqual(scope.getPlayerVideoElement(), adVideo);
+    assert.strictEqual(scope.hasCachedPlayer(), false, 'a disposed player can also return null for its video');
+    const styledAd = makeVideo('https://cdn.media-amazon.com/other.mp4');
+    styledAd.style.display = 'inline-block';
+    scope.videos.push(styledAd);
+    scope.hideStandaloneTwitchVideoAds();
+    styledAd.currentSrc = 'blob:https://www.twitch.tv/normal';
+    scope.hideStandaloneTwitchVideoAds();
+    assert.equal(styledAd.style.display, 'inline-block', 'preserve inline display when the node is recycled');
 
     const workerMarker = new Function(`${extractFunction(src, 'hasVaftWorkerHooks')}\nreturn hasVaftWorkerHooks;`)();
     assert.strictEqual(workerMarker('hookWorkerFetch (vaft) processM3U8'), true);
