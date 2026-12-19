@@ -35,6 +35,9 @@ async function runCsaiChecks(src) {
     assert.strictEqual(classify('https://edge.ads.twitch.tv/ads?bp=preroll'), 'preroll');
     assert.strictEqual(classify('https://edge.ads.twitch.tv/ads'), 'unknown');
     assert.strictEqual(classify('https://gql.twitch.tv/gql'), null);
+    assert.strictEqual(classify('//EDGE.ADS.TWITCH.TV/ads?bp=preroll'), 'preroll');
+    assert.strictEqual(classify('https://edge.ads.twitch.tv.example.test/ads'), null);
+    assert.strictEqual(classify('https://example.test/?redirect=edge.ads.twitch.tv'), null);
 
     const statsFactory = new Function(`
         const csaiRequestStats = { total: 0, blocked: 0, allowed: 0, fetch: 0, xhr: 0, preroll: 0, midroll: 0, unknown: 0 };
@@ -98,7 +101,8 @@ async function runCsaiChecks(src) {
     class FakeXHR {
         constructor() { this.events = []; this.nativeSendCount = 0; this.responseType = ''; }
         open(method, url) { this.method = method; this.url = url; this.readyState = 1; }
-        send() { this.nativeSendCount++; }
+        send() { this.nativeSendCount++; this.status = 200; }
+        abort() { this.readyState = 0; }
         dispatchEvent(event) { this.events.push(event.type); return true; }
     }
     const xhrFactory = new Function('XMLHttpRequest', 'URL', 'Event', 'ProgressEvent', 'setTimeout', `
@@ -127,6 +131,24 @@ async function runCsaiChecks(src) {
     assert.strictEqual(blockedXhr.status, 0);
     assert.deepStrictEqual(blockedXhr.events, ['readystatechange', 'error', 'loadend']);
     assert.strictEqual(xhrScope.records.at(-1).blocked, true);
+
+    blockedXhr.open('GET', '/ordinary');
+    blockedXhr.send();
+    assert.strictEqual(blockedXhr.status, 200, 'a reused XHR must recover its native response properties');
+    const reused = new FakeXHR();
+    reused.open('GET', 'https://edge.ads.twitch.tv/ads');
+    reused.send();
+    reused.open('GET', '/another');
+    reused.send();
+    const cancelled = new FakeXHR();
+    cancelled.open('GET', 'https://edge.ads.twitch.tv/ads');
+    cancelled.send();
+    cancelled.abort();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.strictEqual(reused.status, 200);
+    assert.deepStrictEqual(reused.events, [], 'old blocked requests cannot signal errors on new requests');
+    assert.equal(cancelled.readyState, 0);
+    assert(!cancelled.events.includes('error'), 'aborted request must not emit a delayed network failure');
 
     assert(src.includes('blockCsaiAdRequests: BlockCsaiAdRequests'), 'vaftStatus blocking state missing');
     assert(src.includes('csai: getCsaiStatsSnapshot()'), 'vaftStatus CSAI counters missing');

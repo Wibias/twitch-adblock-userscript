@@ -1,5 +1,13 @@
 # Changelog
 
+## 37.7.0
+
+- Process signed HLS renditions and master playlists with or without query parameters. Recover from stale renditions and empty backup responses, and clear outdated ad and fallback status.
+- Preserve playlist response metadata across rewrites and keep the message bridge active after recoverable worker errors.
+- Skip unnecessary header parsing on ordinary requests, preserve unrelated GraphQL operations and let blocked XHR objects be reused safely.
+- Reconnect quality selection to replacement players, preserve playback above 1440p and restore the original display style of recycled ad videos.
+- Keep both settings in sync without rewriting idle controls. Add German labels, improve keyboard and narrow-screen use, and show live, redacted CSAI counts in Diagnostics.
+
 ## 37.6.5
 
 - Identify Wibias as the current maintainer in userscript managers while preserving upstream attribution and the MIT license in the distributed script.

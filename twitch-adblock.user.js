@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch Adblock Userscript
 // @namespace    https://github.com/0rpi/twitch-adblock-userscript
-// @version      37.6.5
+// @version      37.7.0
 // @description  Blocks Twitch ads (fork of vaft from pixeltris/TwitchAdSolutions) with a 360p/Source ad fallback toggle and auto 1440p60/1080p60 quality (toggleable)
 // @author       Wibias
 // @license      MIT
@@ -53,7 +53,6 @@
     const ourTwitchAdSolutionsVersion = 24;// Used to prevent conflicts with outdated versions of the scripts
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log("skipping vaft as there's another script active. ourVersion:" + ourTwitchAdSolutionsVersion + " activeVersion:" + window.twitchAdSolutionsVersion);
-        window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
         return;
     }
     window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
@@ -74,8 +73,8 @@
         scope.PlayerReloadMinimalRequestsTime = 1500;
         scope.PlayerReloadMinimalRequestsPlayerIndex = 0;
         scope.HasTriggeredPlayerReload = false;
-        scope.StreamInfos = [];
-        scope.StreamInfosByUrl = [];
+        scope.StreamInfos = Object.create(null);
+        scope.StreamInfosByUrl = Object.create(null);
         scope.GQLDeviceID = null;
         scope.ClientVersion = null;
         scope.ClientSession = null;
@@ -125,9 +124,9 @@
         unknown: 0
     };
     function getCsaiRequestType(requestUrl) {
-        if (typeof requestUrl !== 'string' || !requestUrl) return null;
+        if (typeof requestUrl !== 'string' || !/edge\.ads\.twitch\.tv/i.test(requestUrl)) return null;
         try {
-            const parsed = new URL(requestUrl);
+            const parsed = new URL(requestUrl, 'https://www.twitch.tv/');
             if (parsed.hostname.toLowerCase() !== 'edge.ads.twitch.tv') return null;
             const breakPosition = parsed.searchParams.get('bp');
             if (breakPosition === 'midroll') return 'midroll';
@@ -166,7 +165,8 @@
         };
     }
 
-    const vaftRuntimeStatus = {
+    let reportingWorker = null;
+    const emptyRuntimeStatus = {
         channel: null,
         showingAd: false,
         strippingSegments: false,
@@ -176,6 +176,7 @@
         isMidroll: false,
         lastUpdate: null
     };
+    const vaftRuntimeStatus = {...emptyRuntimeStatus};
     function updateVaftRuntimeStatus(nextStatus) {
         if (!nextStatus || typeof nextStatus !== 'object') {
             return;
@@ -287,12 +288,13 @@
                     const workerString = ${workerSourceLiteral};
                     declareOptions(self);
                     BackupPlayerTypes = ${JSON.stringify(BackupPlayerTypes)};
-                    GQLDeviceID = ${GQLDeviceID ? "'" + GQLDeviceID + "'" : null};
-                    AuthorizationHeader = ${AuthorizationHeader ? "'" + AuthorizationHeader + "'" : undefined};
-                    ClientIntegrityHeader = ${ClientIntegrityHeader ? "'" + ClientIntegrityHeader + "'" : null};
-                    ClientVersion = ${ClientVersion ? "'" + ClientVersion + "'" : null};
-                    ClientSession = ${ClientSession ? "'" + ClientSession + "'" : null};
+                    GQLDeviceID = ${JSON.stringify(GQLDeviceID)};
+                    AuthorizationHeader = ${JSON.stringify(AuthorizationHeader)};
+                    ClientIntegrityHeader = ${JSON.stringify(ClientIntegrityHeader)};
+                    ClientVersion = ${JSON.stringify(ClientVersion)};
+                    ClientSession = ${JSON.stringify(ClientSession)};
                     self.addEventListener('message', function(e) {
+                        if (!e.data) return;
                         if (e.data.key == 'UpdateClientVersion') {
                             ClientVersion = e.data.value;
                         } else if (e.data.key == 'UpdateClientSession') {
@@ -314,12 +316,13 @@
                                 if (responseData.error) {
                                     reject(new Error(responseData.error));
                                 } else {
-                                    const response = new Response(responseData.body, {
-                                        status: responseData.status,
-                                        statusText: responseData.statusText,
-                                        headers: responseData.headers
-                                    });
-                                    resolve(response);
+                                    try {
+                                        const {status, statusText, headers, body} = responseData;
+                                        const empty = status === 204 || status === 205 || status === 304;
+                                        resolve(new Response(empty ? null : body, {status, statusText, headers}));
+                                    } catch (error) {
+                                        reject(error);
+                                    }
                                 }
                             }
                         } else if (e.data.key == 'TriggeredPlayerReload') {
@@ -346,18 +349,22 @@
                 }
                 twitchWorkers.add(this);
                 const workerLifetime = new AbortController();
-                const retireWorker = () => {
-                    twitchWorkers.delete(this);
-                    workerLifetime.abort();
-                };
+                // An uncaught exception can emit an error while the worker keeps processing messages.
                 const realTerminate = this.terminate.bind(this);
                 this.terminate = () => {
-                    retireWorker();
+                    twitchWorkers.delete(this);
+                    workerLifetime.abort();
+                    if (reportingWorker === this) {
+                        reportingWorker = null;
+                        Object.assign(vaftRuntimeStatus, emptyRuntimeStatus);
+                        updateAdblockBanner({hasAds: false});
+                    }
                     realTerminate();
                 };
-                this.addEventListener('error', retireWorker, {once: true});
                 this.addEventListener('message', (e) => {
+                    if (workerLifetime.signal.aborted) return;
                     if (e.data?.key === 'UpdateAdBlockBanner') {
+                        reportingWorker = this;
                         updateVaftRuntimeStatus(e.data.runtimeStatus);
                         updateAdblockBanner(e.data);
                     } else if (e.data?.key === 'PauseResumePlayer') {
@@ -403,143 +410,135 @@
     function hookWorkerFetch() {
         console.log('hookWorkerFetch (vaft)');
         const realFetch = fetch;
-        fetch = async function(url, options) {
-            if (typeof url === 'string') {
-                const adCacheEntry = AdSegmentCache.get(url);
-                if (adCacheEntry !== undefined) {
-                    if (adCacheEntry.enhanced) {
-                        return new Response('', { status: 403, statusText: 'ad segment blocked' });
-                    }
-                    return new Promise(function(resolve, reject) {
-                        const send = function() {
-                            return realFetch('data:video/mp4;base64,AAAAKGZ0eXBtcDQyAAAAAWlzb21tcDQyZGFzaGF2YzFpc282aGxzZgAABEltb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAYagAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAABqHRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAURtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAALuAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAADvbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAACzc3RibAAAAGdzdHNkAAAAAAAAAAEAAABXbXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAALuAAAAAAAAzZXNkcwAAAAADgICAIgABAASAgIAUQBUAAAAAAAAAAAAAAAWAgIACEZAGgICAAQIAAAAQc3R0cwAAAAAAAAAAAAAAEHN0c2MAAAAAAAAAAAAAABRzdHN6AAAAAAAAAAAAAAAAAAAAEHN0Y28AAAAAAAAAAAAAAeV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAoAAAAFoAAAAAAGBbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAA9CQAAAAABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABLG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAOxzdGJsAAAAoHN0c2QAAAAAAAAAAQAAAJBhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAoABaABIAAAASAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAAOmF2Y0MBTUAe/+EAI2dNQB6WUoFAX/LgLUBAQFAAAD6AAA6mDgAAHoQAA9CW7y4KAQAEaOuPIAAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAASG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAC4AAAAAAoAAAAAAACB0cmV4AAAAAAAAAAIAAAABAACCNQAAAAACQAAA', options).then(function(response) {
-                                resolve(response);
-                            })['catch'](function(err) {
-                                reject(err);
-                            });
-                        };
-                        send();
-                    });
+        function playlistResponse(response, original, text) {
+            if (text === original) return response;
+            const result = new Response(text, response);
+            // The replacement is decoded text, so byte counts and validators no longer apply.
+            for (const header of ['content-length', 'content-encoding', 'content-range', 'etag', 'digest', 'content-digest']) {
+                result.headers.delete(header);
+            }
+            // ResponseInit omits the final URL and redirect information, including on clones.
+            const {url, type, redirected} = response;
+            function withMetadata(target) {
+                return Object.defineProperties(target, {
+                    url: {value: url}, type: {value: type}, redirected: {value: redirected},
+                    clone: {value() { return withMetadata(Response.prototype.clone.call(this)); }},
+                });
+            }
+            return withMetadata(result);
+        }
+        fetch = async function(input, options) {
+            const isRequest = input instanceof Request;
+            const url = typeof input === 'string' ? input.trimEnd() : isRequest ? input.url : input instanceof URL ? input.href : '';
+            const adCacheEntry = AdSegmentCache.get(url);
+            if (adCacheEntry !== undefined) {
+                if (adCacheEntry.enhanced) {
+                    return new Response('', { status: 403, statusText: 'ad segment blocked' });
                 }
-                url = url.trimEnd();
-                if (url.endsWith('m3u8')) {
-                    return new Promise(function(resolve, reject) {
-                        const processAfter = async function(response) {
-                            if (response.status === 200) {
-                                resolve(new Response(await processM3U8(url, await response.text(), realFetch)));
-                            } else {
-                                resolve(response);
-                            }
-                        };
-                        const send = function() {
-                            return realFetch(url, options).then(processAfter)['catch'](function(err) {
-                                reject(err);
-                            });
-                        };
-                        send();
-                    });
-                } else if (url.includes('/channel/hls/') && !url.includes('picture-by-picture')) {
-                    V2API = url.includes('/api/v2/');
-                    const channelName = (new URL(url)).pathname.match(/([^\/]+)(?=\.\w+$)/)[0];
-                    if (ForceAccessTokenPlayerType) {
-                        const tempUrl = new URL(url);
-                        tempUrl.searchParams.delete('parent_domains');
-                        url = tempUrl.toString();
+                return realFetch('data:video/mp4;base64,AAAAKGZ0eXBtcDQyAAAAAWlzb21tcDQyZGFzaGF2YzFpc282aGxzZgAABEltb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAYagAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAABqHRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAURtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAALuAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAADvbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAACzc3RibAAAAGdzdHNkAAAAAAAAAAEAAABXbXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAALuAAAAAAAAzZXNkcwAAAAADgICAIgABAASAgIAUQBUAAAAAAAAAAAAAAAWAgIACEZAGgICAAQIAAAAQc3R0cwAAAAAAAAAAAAAAEHN0c2MAAAAAAAAAAAAAABRzdHN6AAAAAAAAAAAAAAAAAAAAEHN0Y28AAAAAAAAAAAAAAeV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAoAAAAFoAAAAAAGBbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAA9CQAAAAABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABLG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAOxzdGJsAAAAoHN0c2QAAAAAAAAAAQAAAJBhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAoABaABIAAAASAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAAOmF2Y0MBTUAe/+EAI2dNQB6WUoFAX/LgLUBAQFAAAD6AAA6mDgAAHoQAA9CW7y4KAQAEaOuPIAAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAASG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAC4AAAAAAoAAAAAAACB0cmV4AAAAAAAAAAIAAAABAACCNQAAAAACQAAA', options);
+            }
+
+            // Match the exact rendition advertised by the master, including its signature.
+            if (StreamInfosByUrl[url]) {
+                const response = await realFetch(input, options);
+                if (response.status !== 200) return response;
+                const original = await response.clone().text();
+                const text = await processM3U8(url, original, realFetch);
+                return playlistResponse(response, original, text);
+            }
+            if (!url.includes('/channel/hls/') || url.includes('picture-by-picture')) {
+                return realFetch(input, options);
+            }
+            let master;
+            try {
+                master = new URL(url);
+            } catch {
+                return realFetch(input, options);
+            }
+            const channel = master.pathname.match(/\/channel\/hls\/([^/]+)\.m3u8$/);
+            if (!channel) return realFetch(input, options);
+            if (ForceAccessTokenPlayerType && master.searchParams.has('parent_domains')) {
+                master.searchParams.delete('parent_domains');
+                input = isRequest ? new Request(master.href, input) : master.href;
+            }
+            const response = await realFetch(input, options);
+            if (response.status !== 200) return response;
+            const encodingsM3u8 = await response.clone().text();
+            V2API = master.pathname.includes('/api/v2/');
+            const serverTime = getServerTimeFromM3u8(encodingsM3u8);
+            const channelName = channel[1];
+            let streamInfo = StreamInfos[channelName];
+            // SERVER-TIME advances on its own, without any change to the signed URLs.
+            let playlist = streamInfo && replaceServerTimeInM3u8(streamInfo.EncodingsM3U8, serverTime);
+            if (streamInfo && playlist !== encodingsM3u8) {
+                const prevM3u8Url = getFirstM3u8Url(streamInfo.EncodingsM3U8);
+                let fresh = false;
+                try {
+                    fresh = prevM3u8Url && (await realFetch(prevM3u8Url)).status === 200;
+                } catch {
+                    // A stale rendition must not break the successful master request.
+                }
+                if (!fresh) {
+                    for (const oldUrl of Object.keys(streamInfo.Urls)) {
+                        if (StreamInfosByUrl[oldUrl] === streamInfo) delete StreamInfosByUrl[oldUrl];
                     }
-                    return new Promise(function(resolve, reject) {
-                        const processAfter = async function(response) {
-                            if (response.status == 200) {
-                                const encodingsM3u8 = await response.text();
-                                const serverTime = getServerTimeFromM3u8(encodingsM3u8);
-                                let streamInfo = StreamInfos[channelName];
-                                if (streamInfo != null && streamInfo.EncodingsM3U8 != null) {
-                                    const prevM3u8Url = getFirstM3u8Url(streamInfo.EncodingsM3U8);
-                                    if (!prevM3u8Url || (await realFetch(prevM3u8Url)).status !== 200) {
-                                        streamInfo = null;
-                                    }
-                                }
-                                if (streamInfo == null || streamInfo.EncodingsM3U8 == null) {
-                                    StreamInfos[channelName] = streamInfo = {
-                                        ChannelName: channelName,
-                                        IsShowingAd: false,
-                                        LastPlayerReload: 0,
-                                        EncodingsM3U8: encodingsM3u8,
-                                        ModifiedM3U8: null,
-                                        IsUsingModifiedM3U8: false,
-                                        UsherParams: (new URL(url)).search,
-                                        RequestedAds: new Set(),
-                                        Urls: [],
-                                        ResolutionList: [],
-                                        BackupEncodingsM3U8Cache: [],
-                                        ActiveBackupPlayerType: null,
-                                        IsMidroll: false,
-                                        IsStrippingAdSegments: false,
-                                        NumStrippedAdSegments: 0
-                                    };
-                                    const lines = encodingsM3u8.replaceAll('\r', '').split('\n');
-                                    for (let i = 0; i < lines.length - 1; i++) {
-                                        if (lines[i].startsWith('#EXT-X-STREAM-INF') && lines[i + 1].includes('.m3u8')) {
-                                            const attributes = parseAttributes(lines[i]);
-                                            const resolution = attributes['RESOLUTION'];
-                                            if (resolution) {
-                                                const resolutionInfo = {
-                                                    Resolution: resolution,
-                                                    FrameRate: attributes['FRAME-RATE'],
-                                                    Codecs: attributes['CODECS'] || '',
-                                                    Url: lines[i + 1]
-                                                };
-                                                streamInfo.Urls[lines[i + 1]] = resolutionInfo;
-                                                streamInfo.ResolutionList.push(resolutionInfo);
-                                            }
-                                            StreamInfosByUrl[lines[i + 1]] = streamInfo;
-                                        }
-                                    }
-                                    const decodableResolutionList = streamInfo.ResolutionList.filter((element) => videoCodecFamily(element.Codecs) === 'avc');
-                                    const hasEnhancedVariant = streamInfo.ResolutionList.some((element) => { const family = videoCodecFamily(element.Codecs); return family === 'hevc' || family === 'av1'; });
-                                    if (AlwaysReloadPlayerOnAd || (decodableResolutionList.length > 0 && hasEnhancedVariant && !SkipPlayerReloadOnHevc)) {
-                                        if (decodableResolutionList.length > 0) {
-                                            for (let i = 0; i < lines.length - 1; i++) {
-                                                if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
-                                                    const resSettings = parseAttributes(lines[i].substring(lines[i].indexOf(':') + 1));
-                                                    const codecsKey = 'CODECS';
-                                                    const codecs = resSettings[codecsKey] || '';
-                                                    const codecFamily = videoCodecFamily(codecs);
-                                                    if (codecFamily === 'hevc' || codecFamily === 'av1') {
-                                                        const oldResolution = resSettings['RESOLUTION'];
-                                                        const [targetWidth, targetHeight] = oldResolution.split('x').map(Number);
-                                                        const newResolutionInfo = decodableResolutionList.slice().sort((a, b) => {
-                                                            const [streamWidthA, streamHeightA] = a.Resolution.split('x').map(Number);
-                                                            const [streamWidthB, streamHeightB] = b.Resolution.split('x').map(Number);
-                                                            return Math.abs((streamWidthA * streamHeightA) - (targetWidth * targetHeight)) - Math.abs((streamWidthB * streamHeightB) - (targetWidth * targetHeight));
-                                                        })[0];
-                                                        console.log('ModifiedM3U8 swap ' + resSettings[codecsKey] + ' to ' + newResolutionInfo.Codecs + ' oldRes:' + oldResolution + ' newRes:' + newResolutionInfo.Resolution);
-                                                        lines[i] = lines[i].replace(/CODECS="[^"]+"/, `CODECS="${newResolutionInfo.Codecs}"`);
-                                                        lines[i + 1] = newResolutionInfo.Url + ' '.repeat(i + 1);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if (decodableResolutionList.length > 0 || AlwaysReloadPlayerOnAd) {
-                                            streamInfo.ModifiedM3U8 = lines.join('\n');
-                                        }
-                                    }
-                                }
-                                streamInfo.LastPlayerReload = Date.now();
-                                resolve(new Response(replaceServerTimeInM3u8(streamInfo.IsUsingModifiedM3U8 ? streamInfo.ModifiedM3U8 : streamInfo.EncodingsM3U8, serverTime)));
-                            } else {
-                                resolve(response);
-                            }
-                        };
-                        const send = function() {
-                            return realFetch(url, options).then(processAfter)['catch'](function(err) {
-                                reject(err);
-                            });
-                        };
-                        send();
-                    });
+                    streamInfo = null;
                 }
             }
-            return realFetch.apply(this, arguments);
+            if (!streamInfo) {
+                playlist = encodingsM3u8;
+                streamInfo = StreamInfos[channelName] = {
+                    ChannelName: channelName,
+                    IsShowingAd: false,
+                    EncodingsM3U8: encodingsM3u8,
+                    ModifiedM3U8: null,
+                    IsUsingModifiedM3U8: false,
+                    UsherParams: master.search,
+                    RequestedAds: new Set(),
+                    Urls: Object.create(null),
+                    BackupEncodingsM3U8Cache: Object.create(null),
+                    ActiveBackupPlayerType: null,
+                    IsMidroll: false,
+                    IsStrippingAdSegments: false,
+                    NumStrippedAdSegments: 0
+                };
+                const lines = encodingsM3u8.replaceAll('\r', '').split('\n');
+                const avc = [];
+                const enhanced = [];
+                for (let i = 0; i < lines.length - 1; i++) {
+                    if (!lines[i].startsWith('#EXT-X-STREAM-INF') || !lines[i + 1].includes('.m3u8')) continue;
+                    const attributes = parseAttributes(lines[i]);
+                    const resolution = attributes.RESOLUTION;
+                    if (typeof resolution !== 'string' || !/^\d+x\d+$/.test(resolution)) continue;
+                    const rendition = lines[i + 1].trim();
+                    const info = {
+                        Resolution: resolution,
+                        FrameRate: attributes['FRAME-RATE'],
+                        Codecs: attributes.CODECS || '',
+                    };
+                    streamInfo.Urls[rendition] = info;
+                    StreamInfosByUrl[rendition] = streamInfo;
+                    const family = videoCodecFamily(info.Codecs);
+                    const [width, height] = resolution.split('x').map(Number);
+                    const variant = { index: i, url: rendition, pixels: width * height, codecs: info.Codecs };
+                    if (family === 'avc') avc.push(variant);
+                    if (family === 'hevc' || family === 'av1') enhanced.push(variant);
+                }
+                if (AlwaysReloadPlayerOnAd || (avc.length && enhanced.length && !SkipPlayerReloadOnHevc)) {
+                    for (const {index, pixels} of enhanced) {
+                        if (!avc.length) break;
+                        const closest = avc.reduce((a, b) => Math.abs(a.pixels - pixels) <= Math.abs(b.pixels - pixels) ? a : b);
+                        lines[index] = lines[index].replace(/CODECS="[^"]+"/, 'CODECS="' + closest.codecs + '"');
+                        lines[index + 1] = closest.url + ' '.repeat(index + 1);
+                    }
+                    streamInfo.ModifiedM3U8 = lines.join('\n');
+                }
+            }
+            streamInfo.LastPlayerReload = Date.now();
+            if (streamInfo.IsUsingModifiedM3U8) {
+                playlist = replaceServerTimeInM3u8(streamInfo.ModifiedM3U8, serverTime);
+            }
+            return playlistResponse(response, encodingsM3u8, playlist);
         };
     }
     function getServerTimeFromM3u8(encodingsM3u8) {
@@ -705,7 +704,7 @@
                             if (streamInfo.RequestedAds.size > 100) {
                                 streamInfo.RequestedAds.delete(streamInfo.RequestedAds.values().next().value);
                             }
-                            fetch(lines[i + 1]).then((response)=>{response.blob()});
+                            fetch(lines[i + 1]).then(response => response.blob()).catch(() => {});
                             break;
                         }
                     }
@@ -713,7 +712,7 @@
             }
             const currentResolution = streamInfo.Urls[url];
             if (!currentResolution) {
-                console.log('Ads will leak due to missing resolution info for ' + url);
+                console.debug('[vaft] missing rendition information');
                 return textStr;
             }
             const currentCodecs = currentResolution.Codecs || '';
@@ -764,6 +763,7 @@
                         try {
                             const selectedBackup = {};
                             const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution, selectedBackup);
+                            if (!streamM3u8Url) throw new Error('No matching backup rendition');
                             const streamM3u8Response = await realFetch(streamM3u8Url);
                             if (streamM3u8Response.status == 200) {
                                 const m3u8Text = await streamM3u8Response.text();
@@ -805,10 +805,10 @@
             if (backupM3u8) {
                 textStr = backupM3u8;
                 if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
-                    streamInfo.ActiveBackupPlayerType = backupPlayerType;
                     console.log(`Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backupPlayerType})`);
                 }
             }
+            streamInfo.ActiveBackupPlayerType = backupPlayerType;
             const effectiveCodecFamily = backupM3u8 ? backupCodecFamily : currentCodecFamily;
             const effectiveIsEnhanced = effectiveCodecFamily === 'hevc' || effectiveCodecFamily === 'av1';
             const stripEnhanced = isEnhanced && streamInfo.ModifiedM3U8;
@@ -819,6 +819,7 @@
             console.log('Finished blocking ads');
             const wasStrippingAdSegments = streamInfo.IsStrippingAdSegments;
             streamInfo.IsShowingAd = false;
+            streamInfo.IsMidroll = false;
             streamInfo.IsStrippingAdSegments = false;
             streamInfo.NumStrippedAdSegments = 0;
             streamInfo.ActiveBackupPlayerType = null;
@@ -853,6 +854,7 @@
         return textStr;
     }
     function parseAttributes(str) {
+        if (str.startsWith('#')) str = str.slice(str.indexOf(':') + 1);
         return Object.fromEntries(
             str.split(/(?:^|,)((?:[^=]*)=(?:"[^"]*"|[^,]*))/)
             .filter(Boolean)
@@ -951,8 +953,18 @@
             return false;
         }
     }
+    function getAttachedPlayerVideo() {
+        try {
+            const video = playerForMonitoringBuffering?.player?.getHTMLVideoElement?.();
+            if (video && video.isConnected !== false) return video;
+        } catch {
+            // Twitch may dispose of the player while navigating to another channel.
+        }
+        playerForMonitoringBuffering = null;
+        return null;
+    }
     function getPlayerVideoElement() {
-        const knownPlayerVideo = playerForMonitoringBuffering?.player?.getHTMLVideoElement?.();
+        const knownPlayerVideo = getAttachedPlayerVideo();
         if (knownPlayerVideo && !isStandaloneTwitchAdVideo(knownPlayerVideo)) {
             return knownPlayerVideo;
         }
@@ -967,7 +979,7 @@
     }
     window.vaftGetPlayerVideoElement = getPlayerVideoElement;
     function hideStandaloneTwitchVideoAds() {
-        const primaryVideo = playerForMonitoringBuffering?.player?.getHTMLVideoElement?.();
+        const primaryVideo = getAttachedPlayerVideo();
         const videos = document.getElementsByTagName('video');
         for (let i = 0; i < videos.length; i++) {
             const video = videos[i];
@@ -976,17 +988,27 @@
                 if (!video.dataset.vaftAdHidden) {
                     video.dataset.vaftAdHidden = '1';
                     video.dataset.vaftAdWasMuted = video.muted ? '1' : '0';
+                    video.dataset.vaftAdDisplay = video.style.display;
+                    video.dataset.vaftAdPriority = video.style.getPropertyPriority?.('display') || '';
                 }
-                video.style.setProperty('display', 'none', 'important');
+                if (video.style.display !== 'none' || video.style.getPropertyPriority?.('display') !== 'important') {
+                    video.style.setProperty('display', 'none', 'important');
+                }
                 try {
-                    video.muted = true;
+                    if (!video.muted) video.muted = true;
                     if (!video.paused) video.pause();
                 } catch {}
-            } else if (video.dataset.vaftAdHidden && !isAdVideo) {
+            } else if (video.dataset.vaftAdHidden) {
                 const wasMuted = video.dataset.vaftAdWasMuted === '1';
+                if (video.dataset.vaftAdDisplay) {
+                    video.style.setProperty('display', video.dataset.vaftAdDisplay, video.dataset.vaftAdPriority);
+                } else {
+                    video.style.removeProperty('display');
+                }
                 delete video.dataset.vaftAdHidden;
                 delete video.dataset.vaftAdWasMuted;
-                video.style.removeProperty('display');
+                delete video.dataset.vaftAdDisplay;
+                delete video.dataset.vaftAdPriority;
                 try { video.muted = wasMuted; } catch {}
             }
         }
@@ -1073,10 +1095,14 @@
         setTimeout(monitorPlayerBuffering, PlayerBufferingDelay);
     }
     function updateAdblockBanner(data) {
+        isActivelyStrippingAds = Boolean(data.hasAds && data.isStrippingAdSegments);
+        // The channel page suppresses the notice and uses the worker state directly.
+        if (window.self === window.top) return;
         const playerRootDiv = document.querySelector('.video-player');
         if (playerRootDiv != null) {
             let adBlockDiv = null;
             adBlockDiv = playerRootDiv.querySelector('.adblock-overlay');
+            if (!adBlockDiv && !data.hasAds) return;
             if (adBlockDiv == null) {
                 adBlockDiv = document.createElement('div');
                 adBlockDiv.className = 'adblock-overlay';
@@ -1086,7 +1112,6 @@
                 playerRootDiv.appendChild(adBlockDiv);
             }
             if (adBlockDiv != null) {
-                isActivelyStrippingAds = data.isStrippingAdSegments;
                 adBlockDiv.P.textContent = 'Blocking' + (data.isMidroll ? ' midroll' : '') + ' ads' + (data.isStrippingAdSegments ? ' (stripping)' : '');
                 adBlockDiv.style.display = data.hasAds && playerBufferState.isLive ? 'block' : 'none';
             }
@@ -1161,7 +1186,9 @@
             const target = pickPreferredPlayerQuality(player.getQualities());
             if (!target) return false;
             const current = player.getQuality?.();
-            if (current === target ||
+            const currentHeight = Number(current?.height) || Number(/^(\d+)p/i.exec(current?.name)?.[1]) ||
+                getPlayerVideoElement()?.videoHeight;
+            if (currentHeight > 1440 || current === target ||
                 (current?.group && current.group === target.group) ||
                 (!current?.group && current?.name && current.name === target.name)) return true;
             player.setQuality(target, true);
@@ -1303,14 +1330,14 @@
                     return Promise.reject(new TypeError('Failed to fetch'));
                 }
             }
-            let requestHeaders;
-            try {
-                requestHeaders = new Headers(init?.headers ?? (isRequest ? input.headers : undefined));
-            } catch {
-                requestHeaders = new Headers();
-            }
             let nextInit = init;
-            if (requestUrl.includes('gql')) {
+            if (/^(?:https:)?\/\/gql\.twitch\.tv(?::443)?\/gql(?:[?#]|$)/i.test(requestUrl)) {
+                let requestHeaders;
+                try {
+                    requestHeaders = new Headers(init?.headers ?? (isRequest ? input.headers : undefined));
+                } catch {
+                    return realFetch.call(this, input, init, ...args);
+                }
                 const deviceId = requestHeaders.get('X-Device-Id') ?? requestHeaders.get('Device-ID');
                 if (typeof deviceId === 'string' && GQLDeviceID != deviceId) {
                     GQLDeviceID = deviceId;
@@ -1334,25 +1361,26 @@
                 }
 
                 const body = typeof nextInit?.body === 'string' ? nextInit.body : null;
-                if (body?.includes('PlaybackAccessToken') && body.includes('picture-by-picture')) {
-                    nextInit = {...(nextInit || {}), body: ''};
-                } else if (ForceAccessTokenPlayerType && body?.includes('PlaybackAccessToken')) {
+                if (body?.includes('PlaybackAccessToken')) {
                     try {
-                        let replacedPlayerType = '';
+                        let changed = false;
                         const newBody = JSON.parse(body);
                         const operations = Array.isArray(newBody) ? newBody : [newBody];
                         for (const operation of operations) {
-                            if (operation?.variables?.playerType && operation.variables.playerType !== ForceAccessTokenPlayerType) {
-                                replacedPlayerType = operation.variables.playerType;
+                            if (!operation?.operationName?.startsWith('PlaybackAccessToken') &&
+                                !/^\s*query\s+PlaybackAccessToken/.test(operation?.query)) continue;
+                            const type = operation.variables?.playerType;
+                            // In a batch, rewrite in place so responses still match their operation indices.
+                            if (type === 'picture-by-picture' && operations.length === 1) {
+                                nextInit = {...init, body: ''};
+                            } else if (ForceAccessTokenPlayerType && type && type !== ForceAccessTokenPlayerType) {
                                 operation.variables.playerType = ForceAccessTokenPlayerType;
+                                changed = true;
                             }
                         }
-                        if (replacedPlayerType) {
-                            console.log(`Replaced '${replacedPlayerType}' player type with '${ForceAccessTokenPlayerType}' player type`);
-                            nextInit = {...(nextInit || {}), body: JSON.stringify(newBody)};
-                        }
-                    } catch (error) {
-                        console.debug('[vaft] ignored malformed PlaybackAccessToken request body', error);
+                        if (changed) nextInit = {...init, body: JSON.stringify(newBody)};
+                    } catch {
+                        console.debug('[vaft] ignored malformed PlaybackAccessToken request body');
                     }
                 }
             }
@@ -1363,41 +1391,50 @@
         if (typeof XMLHttpRequest === 'undefined') return;
         const realOpen = XMLHttpRequest.prototype.open;
         const realSend = XMLHttpRequest.prototype.send;
+        const realAbort = XMLHttpRequest.prototype.abort;
+        const requests = new WeakMap();
+
+        // A single XMLHttpRequest can be opened again, even from its own event handlers.
+        function reset(xhr) {
+            const previous = requests.get(xhr);
+            if (!previous) return;
+            requests.delete(xhr);
+            for (const key of previous.overrides) delete xhr[key];
+        }
         XMLHttpRequest.prototype.open = function(method, url, ...args) {
-            const requestUrl = typeof url === 'string' ? url : (typeof URL !== 'undefined' && url instanceof URL ? url.href : '');
-            const csaiType = getCsaiRequestType(requestUrl);
-            this.__vaftCsaiType = csaiType;
-            this.__vaftBlockCsai = Boolean(csaiType && BlockCsaiAdRequests === true);
-            if (csaiType) {
-                recordCsaiRequest(csaiType, 'xhr', this.__vaftBlockCsai);
-            }
+            reset(this);
+            const type = getCsaiRequestType(url instanceof URL ? url.href : url);
+            if (type) requests.set(this, { type, overrides: [] });
             return realOpen.call(this, method, url, ...args);
         };
+        XMLHttpRequest.prototype.abort = function() {
+            reset(this);
+            return realAbort.call(this);
+        };
         XMLHttpRequest.prototype.send = function(...args) {
-            if (!this.__vaftBlockCsai) {
-                return realSend.apply(this, args);
-            }
-            const xhr = this;
+            const request = requests.get(this);
+            if (!request) return realSend.apply(this, args);
+            if (request.sent) throw new DOMException('Request already sent', 'InvalidStateError');
+            const blocked = BlockCsaiAdRequests === true;
+            recordCsaiRequest(request.type, 'xhr', blocked);
+            if (!blocked) return realSend.apply(this, args);
+            request.sent = true;
             setTimeout(() => {
-                const emptyResponse = xhr.responseType === '' || xhr.responseType === 'text' ? '' : null;
+                if (requests.get(this) !== request) return;
                 const finalState = {
-                    readyState: 4,
-                    status: 0,
-                    statusText: '',
-                    response: emptyResponse,
-                    responseText: '',
-                    responseURL: ''
+                    readyState: 4, status: 0, statusText: '', responseURL: '',
+                    response: this.responseType === '' || this.responseType === 'text' ? '' : null,
                 };
                 for (const [key, value] of Object.entries(finalState)) {
                     try {
-                        Object.defineProperty(xhr, key, { value, configurable: true });
+                        Object.defineProperty(this, key, { value, configurable: true });
+                        request.overrides.push(key);
                     } catch {}
                 }
-                try { xhr.dispatchEvent(new Event('readystatechange')); } catch {}
-                try { xhr.dispatchEvent(new ProgressEvent('error')); } catch {}
-                try { xhr.dispatchEvent(new ProgressEvent('loadend')); } catch {}
+                this.dispatchEvent(new Event('readystatechange'));
+                if (requests.get(this) === request) this.dispatchEvent(new ProgressEvent('error'));
+                if (requests.get(this) === request) this.dispatchEvent(new ProgressEvent('loadend'));
             }, 0);
-            return undefined;
         };
     }
     function onContentLoaded() {
@@ -1517,8 +1554,11 @@
         }
     }
     declareOptions(window);
+    let renderModes = null;
+    let autoQualityMode = 'on';
     try {
         BlockCsaiAdRequests = localStorage.getItem('twitchAdSolutions_blockCsaiAdRequests') === 'true';
+        if (localStorage.getItem('vaftAutoQuality') === 'off') autoQualityMode = 'off';
     } catch {}
     const allBackupPlayerTypes = BackupPlayerTypes;
     const applyAdBackupMode = (mode) => {
@@ -1551,194 +1591,318 @@
         postTwitchWorkerMessage('AllSegmentsAreAdSegments');
     };
     window.setAdBackupMode = (mode) => {
+        mode = mode === 'source' ? 'source' : '360p';
         applyAdBackupMode(mode);
         try {
             localStorage.setItem('adBackupMode', mode);
         } catch {}
         postTwitchWorkerMessage('UpdateBackupPlayerTypes', BackupPlayerTypes);
+        renderModes?.();
     };
-    // Auto-quality preference: 'on' (default) or 'off'. Stored separately so
-    // disabling it never changes the ad fallback mode above.
-    function getAutoQualityMode() {
-        try {
-            return localStorage.getItem('vaftAutoQuality') === 'off' ? 'off' : 'on';
-        } catch {
-            return 'on';
-        }
-    }
-    window.getAutoQuality = getAutoQualityMode;
+    window.getAutoQuality = () => autoQualityMode;
     window.getCsaiBlocking = () => BlockCsaiAdRequests === true;
     window.setCsaiBlocking = (enabled) => {
         BlockCsaiAdRequests = enabled === true || enabled === 'true' || enabled === 'on';
         try {
             localStorage.setItem('twitchAdSolutions_blockCsaiAdRequests', BlockCsaiAdRequests ? 'true' : 'false');
         } catch {}
+        renderModes?.();
         return BlockCsaiAdRequests;
     };
     window.setAutoQuality = (mode) => {
+        autoQualityMode = mode === 'off' ? 'off' : 'on';
         try {
-            localStorage.setItem('vaftAutoQuality', mode === 'off' ? 'off' : 'on');
+            localStorage.setItem('vaftAutoQuality', autoQualityMode);
         } catch {}
+        renderModes?.(autoQualityMode === 'on');
     };
     window.vaftStatus = () => {
         return {
-            version: '37.6.5',
+            version: '37.7.0',
             workerCount: twitchWorkers.size,
             backupMode: BackupPlayerTypes.includes('autoplay') ? '360p' : 'source',
-            autoQuality: getAutoQualityMode(),
+            autoQuality: autoQualityMode,
             blockCsaiAdRequests: BlockCsaiAdRequests,
             csai: getCsaiStatsSnapshot(),
             ...vaftRuntimeStatus
         };
     };
     window.addEventListener('storage', (e) => {
-        if (e.key === 'adBackupMode') {
+        if (e.storageArea && e.storageArea !== localStorage) return;
+        const cleared = e.key === null;
+        if (cleared || e.key === 'adBackupMode') {
             applyAdBackupMode(e.newValue);
             postTwitchWorkerMessage('UpdateBackupPlayerTypes', BackupPlayerTypes);
-        } else if (e.key === 'twitchAdSolutions_blockCsaiAdRequests') {
+        }
+        if (cleared || e.key === 'twitchAdSolutions_blockCsaiAdRequests') {
             BlockCsaiAdRequests = e.newValue === 'true';
         }
+        if (cleared || e.key === 'vaftAutoQuality') {
+            autoQualityMode = e.newValue === 'off' ? 'off' : 'on';
+            renderModes?.(autoQualityMode === 'on');
+        } else if (e.key === 'adBackupMode' || e.key === 'twitchAdSolutions_blockCsaiAdRequests') {
+            renderModes?.();
+        }
     });
-})();
+    if (window.self === window.top) renderModes = installControls();
+    function installControls() {
+        const lang = navigator.language.split('-')[0];
+        const local = (en, de, fr) => lang === 'de' ? de : lang === 'fr' ? fr : en;
+        const adLabel = local('Ad', 'Werbung', 'Pub');
+        const qualityLabel = local('Quality', 'Qualität', 'Qualité');
+        const source = local('Source', 'Quelle', 'Source');
+        const off = local('Off', 'Aus', 'Désactivée');
+        const on = local('on', 'an', 'activé');
+        const diagnostics = local('Diagnostics', 'Diagnose', 'Diagnostic');
+        const box = document.createElement('div');
+        box.id = 'vaft-ad-mode';
+        box.lang = ['de', 'fr'].includes(lang) ? lang : 'en';
+        box.innerHTML = `
+            <span class="vaft-group" role="group" aria-label="${adLabel}">
+                <span>${adLabel}</span>
+                <button type="button" data-kind="ad" data-mode="360p">360p</button>
+                <button type="button" data-kind="ad" data-mode="source">${source}</button>
+            </span>
+            <span class="vaft-group" role="group" aria-label="${qualityLabel}">
+                <span>${qualityLabel}</span>
+                <button type="button" data-kind="quality" data-mode="on">Auto</button>
+                <button type="button" data-kind="quality" data-mode="off">${off}</button>
+            </span>
+            <details class="vaft-diagnostics">
+                <summary>${diagnostics}</summary>
+                <div class="vaft-diagnostics-body">
+                    <textarea readonly rows="8"></textarea>
+                    <button type="button">${local('Copy diagnostics', 'Diagnose kopieren', 'Copier le diagnostic')}</button>
+                    <small role="status"></small>
+                </div>
+            </details>`;
+        const buttons = box.querySelectorAll('button[data-kind]');
+        const hints = {
+            '360p': local('Use 360p if both Source feeds have ads', 'Bei Werbung in beiden Quellstreams auf 360p wechseln', 'Passer en 360p si les deux flux Source ont de la pub'),
+            source: local('Keep Source quality even if playback freezes during ads', 'Quellqualität behalten, auch wenn das Bild bei Werbung einfriert', 'Garder la qualité Source même si la lecture se fige pendant la pub'),
+            on: local('Prefer 1440p60 or 1080p60 when available', 'Wenn verfügbar, 1440p60 oder 1080p60 bevorzugen', 'Privilégier 1440p60 ou 1080p60 si disponible'),
+            off: local('Leave the player quality unchanged', 'Qualität dem Player überlassen', 'Ne pas modifier la qualité du lecteur')
+        };
+        for (const button of buttons) {
+            button.title = hints[button.dataset.mode];
+            button.addEventListener('click', () => {
+                if (button.dataset.kind === 'ad') window.setAdBackupMode(button.dataset.mode);
+                else window.setAutoQuality(button.dataset.mode);
+            });
+        }
+        const details = box.querySelector('details');
+        const panel = box.querySelector('.vaft-diagnostics-body');
+        const output = panel.querySelector('textarea');
+        const copy = panel.querySelector('button');
+        const status = panel.querySelector('small');
+        output.setAttribute('aria-label', local('Playback diagnostics', 'Wiedergabediagnose', 'Diagnostic de lecture'));
 
-(() => {
-  if (window.self !== window.top || typeof window.setAdBackupMode !== 'function') return;
-  document.addEventListener('DOMContentLoaded', () => document.head.insertAdjacentHTML('beforeend', '<style>.player-adblock-notice,[data-a-target="video-ad-label"],div:has(> [data-a-target="video-ad-label"]),[data-a-target="video-ad-countdown"],[data-test-selector="ad-banner-default-text"]{display:none!important}#vaft-ad-mode{display:inline-flex;align-items:center;gap:2px;margin-right:8px;font-size:12px;font-weight:600}#vaft-ad-mode span{margin-right:4px;color:var(--color-text-alt-2,#adadb8)}#vaft-ad-mode button{padding:3px 8px;border:0;border-radius:4px;cursor:pointer;background:var(--color-background-button-secondary-default,#2f2f35);color:var(--color-text-button-secondary,#efeff1)}#vaft-ad-mode button[aria-pressed="true"]{background:var(--color-background-button-primary-default,#9147ff);color:var(--color-text-button-primary,#fff)}#vaft-ad-mode .vaft-sep{margin:0 6px;opacity:.5}#vaft-ad-mode .vaft-diagnostics{position:relative;margin-inline-start:6px}#vaft-ad-mode .vaft-diagnostics summary{cursor:pointer}#vaft-ad-mode .vaft-diagnostics-body{position:absolute;z-index:9;inset-inline-end:0;width:min(22rem,85vw);padding:10px;background:var(--color-background-base,#18181b);color:var(--color-text-base,#efeff1);border:1px solid var(--color-border-base,#53535f)}#vaft-ad-mode .vaft-diagnostics textarea{box-sizing:border-box;width:100%;margin-bottom:6px;background:inherit;color:inherit}#vaft-ad-mode .vaft-diagnostics small{margin-inline-start:6px}</style>'));
-  let lastUrl = '';
-  let done = false;
+        function positionPanel() {
+            if (!details.open || !box.isConnected) return;
+            const anchor = box.getBoundingClientRect();
+            const left = Math.max(8, Math.min(anchor.right - panel.offsetWidth, innerWidth - panel.offsetWidth - 8));
+            panel.style.left = (left - anchor.left) + 'px';
+            panel.classList.remove('vaft-above');
+            panel.style.removeProperty('max-height');
+            // The logged-out Twitch banner can cover the bottom of the viewport.
+            const rect = panel.getBoundingClientRect();
+            const visible = rect.bottom <= innerHeight - 8 &&
+                panel.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.bottom - 4));
+            if (visible) return;
+            const above = anchor.top - 14;
+            const below = innerHeight - anchor.bottom - 14;
+            const openAbove = above >= rect.height || above > below;
+            if (openAbove) panel.classList.add('vaft-above');
+            panel.style.maxHeight = Math.max(0, openAbove ? above : below) + 'px';
+        }
 
-  const q = s => document.querySelector(s);
-  const isAutoQualityOn = () => {
-    try {
-      if (typeof window.getAutoQuality === 'function') return window.getAutoQuality() !== 'off';
-      return localStorage.getItem('vaftAutoQuality') !== 'off';
-    } catch {
-      return true;
+        function refreshReport(opening = false) {
+            if (!details.open || !box.isConnected) return;
+            const current = window.vaftStatus();
+            const count = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+            const activity = current.strippingSegments === true ? local('segment filtering', 'Segmente gefiltert', 'filtrage des segments')
+                : current.showingAd === true ? local('ad break', 'Werbepause', 'pause pub')
+                : Number.isFinite(current.lastUpdate) ? local('no reported ad break', 'keine Werbung gemeldet', 'aucune pub signalée')
+                : local('waiting for player report', 'warte auf den Player', 'en attente du lecteur');
+            // Only formatted flags, numeric counters and the version may enter the clipboard.
+            const report = [
+                'Twitch Adblock ' + (/^\d+\.\d+\.\d+$/.test(current.version) ? current.version : '?'),
+                local('Twitch workers', 'Twitch-Worker', 'Workers Twitch') + ': ' + count(current.workerCount),
+                local('Player activity', 'Wiedergabe', 'Lecture') + ': ' + activity,
+                local('Backup mode', 'Ersatzqualität', 'Qualité de secours') + ': ' + (current.backupMode === 'source' ? source : '360p'),
+                local('Fallback reported', 'Ersatzstream', 'Flux de secours') + ': ' + (current.backupPlayerType ? local('yes', 'ja', 'oui') : local('no', 'nein', 'non')),
+                local('Auto quality', 'Auto-Qualität', 'Qualité auto') + ': ' + (current.autoQuality === 'off' ? off.toLowerCase() : local('on', 'an', 'activée')),
+                local('CSAI blocking', 'CSAI-Blockierung', 'Blocage CSAI') + ': ' + (current.blockCsaiAdRequests === true ? on : local('off', 'aus', 'désactivé')),
+                local('CSAI requests / blocked', 'CSAI-Anfragen / blockiert', 'Requêtes CSAI / bloquées') + ': ' + count(current.csai?.total) + ' / ' + count(current.csai?.blocked)
+            ].join('\n');
+            if (!opening && output.value === report) return;
+            if (output.value !== report) output.value = report;
+            status.textContent = '';
+            resizeReport();
+        }
+        function resizeReport() {
+            if (!details.open) return;
+            output.style.height = 'auto';
+            output.style.height = (output.scrollHeight + 2) + 'px';
+            positionPanel();
+        }
+        details.addEventListener('toggle', () => {
+            status.textContent = '';
+            if (details.open) {
+                refreshReport(true);
+                window.addEventListener('resize', resizeReport);
+            } else {
+                window.removeEventListener('resize', resizeReport);
+            }
+        });
+        details.addEventListener('keydown', event => {
+            if (event.key === 'Escape' && details.open) {
+                event.stopPropagation();
+                details.open = false;
+                details.querySelector('summary').focus();
+            }
+        });
+        copy.addEventListener('click', async () => {
+            refreshReport();
+            const text = output.value;
+            try {
+                await navigator.clipboard.writeText(text);
+                if (details.open && output.value === text) status.textContent = local('Copied.', 'Kopiert.', 'Copié.');
+            } catch {
+                if (!details.open) return;
+                output.focus();
+                output.select();
+                status.textContent = local('Copy the selected text.', 'Markierten Text kopieren.', 'Copiez le texte sélectionné.');
+            }
+            positionPanel();
+        });
+
+        const resetAutoQuality = startAutoQuality();
+        let share = null;
+        function render(resetQuality = false) {
+            if (resetQuality) resetAutoQuality();
+            const adMode = BackupPlayerTypes.includes('autoplay') ? '360p' : 'source';
+            for (const button of buttons) {
+                const mode = button.dataset.kind === 'ad' ? adMode : window.getAutoQuality();
+                const pressed = String(button.dataset.mode === mode);
+                if (button.getAttribute('aria-pressed') !== pressed) button.setAttribute('aria-pressed', pressed);
+            }
+            refreshReport();
+        }
+        function ensureAdModeButtons() {
+            if (isDocumentActuallyHidden()) return;
+            if (box.isConnected && box.nextElementSibling === share) {
+                refreshReport();
+                return;
+            }
+            if (details.open) details.open = false;
+            share = document.querySelector('[data-a-target="share-button"]');
+            if (!share) {
+                box.remove();
+                return;
+            }
+            share.before(box);
+            render();
+        }
+        function mount() {
+            const style = document.createElement('style');
+            style.textContent = `
+                .player-adblock-notice, [data-a-target="video-ad-label"],
+                div:has(> [data-a-target="video-ad-label"]), [data-a-target="video-ad-countdown"],
+                [data-test-selector="ad-banner-default-text"] { display: none !important }
+                #vaft-ad-mode {
+                    position: relative;
+                    display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end;
+                    min-width: 0; max-width: 100%; gap: 6px 8px; margin-inline-end: 6px;
+                    font-size: 12px; line-height: 1.4; font-weight: 600; color: var(--color-text-base, #efeff1);
+                }
+                #vaft-ad-mode .vaft-group { display: inline-flex; align-items: center; gap: 2px }
+                #vaft-ad-mode .vaft-group span { margin-inline-end: 2px; color: var(--color-text-alt-2, #adadb8) }
+                #vaft-ad-mode button, #vaft-ad-mode summary {
+                    box-sizing: border-box; cursor: pointer; white-space: nowrap; color: inherit;
+                    font: inherit; border: 0; border-radius: 5px; padding: 0 6px; line-height: 30px;
+                }
+                #vaft-ad-mode button {
+                    background: var(--color-background-button-secondary-default, #2f2f35);
+                    color: var(--color-text-button-secondary, #efeff1);
+                }
+                #vaft-ad-mode button[aria-pressed="true"] {
+                    background: var(--color-background-button-primary-default, #772ce8);
+                    color: var(--color-text-button-primary, white);
+                }
+                #vaft-ad-mode summary { display: list-item; padding-inline: 3px; list-style-position: inside }
+                #vaft-ad-mode details { position: static }
+                #vaft-ad-mode details[open] summary { background: var(--color-background-button-secondary-default, #2f2f35) }
+                @media (hover: hover) {
+                    #vaft-ad-mode button:hover, #vaft-ad-mode summary:hover {
+                        background: var(--color-background-button-secondary-hover, color-mix(in srgb, var(--color-background-button-secondary-default, #2f2f35), currentColor 12%));
+                        color: var(--color-text-button-secondary, #fff);
+                    }
+                    #vaft-ad-mode button[aria-pressed="true"]:hover {
+                        background: var(--color-background-button-primary-hover, #5c16c5);
+                        color: var(--color-text-button-primary, white);
+                    }
+                }
+                #vaft-ad-mode :focus-visible { outline: 2px solid var(--color-text-base, #efeff1); outline-offset: 0 }
+                #vaft-ad-mode button:active, #vaft-ad-mode summary:active { box-shadow: inset 0 0 0 2px currentColor }
+                @media (forced-colors: active) {
+                    #vaft-ad-mode button[aria-pressed="true"] { border: 2px solid Highlight }
+                }
+                @media (pointer: coarse) {
+                    #vaft-ad-mode button, #vaft-ad-mode summary { line-height: 44px; min-width: 44px }
+                }
+                #vaft-ad-mode .vaft-diagnostics-body {
+                    box-sizing: border-box; position: absolute; z-index: 9; top: calc(100% + 6px);
+                    width: min(332px, 100vw - 16px); max-height: calc(100dvh - 16px); overflow: auto;
+                    padding: 12px; border: 1px solid var(--color-border-base, #53535f); border-radius: 8px;
+                    background: var(--color-background-base, #18181b); box-shadow: 0 4px 16px rgb(0 0 0 / 18%);
+                }
+                #vaft-ad-mode .vaft-above { top: auto; bottom: calc(100% + 6px) }
+                #vaft-ad-mode textarea {
+                    display: block; box-sizing: border-box; width: 100%; resize: vertical; margin: 0 0 10px;
+                    padding: 6px 8px; background: inherit; color: inherit; font: 12px/1.5 monospace;
+                    border: 1px solid var(--color-border-base, #53535f); border-radius: 4px;
+                }
+                #vaft-ad-mode small:not(:empty) { display: block; margin-top: 6px; font-size: 12px; font-weight: 400 }
+            `;
+            document.head.append(style);
+            ensureAdModeButtons();
+            setInterval(ensureAdModeButtons, 1000);
+        }
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount, {once: true});
+        else mount();
+
+        return render;
     }
-  };
 
-  async function setQuality() {
-    return typeof window.vaftSetPreferredQuality === 'function'
-      && window.vaftSetPreferredQuality();
-  }
-
-  function renderModes(box) {
-    const adMode = window.BackupPlayerTypes?.includes('autoplay') ? '360p' : 'source';
-    const qMode = isAutoQualityOn() ? 'on' : 'off';
-    box.querySelectorAll('button[data-kind="ad"]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === adMode)));
-    box.querySelectorAll('button[data-kind="quality"]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === qMode)));
-  }
-
-  function mountDiagnostics(box) {
-    if (typeof window.vaftStatus !== 'function') return;
-    const details = document.createElement('details');
-    details.className = 'vaft-diagnostics';
-    const summary = document.createElement('summary');
-    summary.textContent = navigator.language.startsWith('fr') ? 'Diagnostic' : 'Diagnostics';
-    const panel = document.createElement('div');
-    panel.className = 'vaft-diagnostics-body';
-
-    const output = document.createElement('textarea');
-    output.readOnly = true;
-    output.rows = 7;
-    output.setAttribute('aria-label', 'Playback diagnostics');
-    const copy = document.createElement('button');
-    copy.type = 'button';
-    copy.textContent = 'Copy diagnostics';
-    const status = document.createElement('small');
-    status.setAttribute('role', 'status');
-    function refresh() {
-      const current = window.vaftStatus();
-      const workerCount = Number.isSafeInteger(current.workerCount) && current.workerCount >= 0 ? current.workerCount : 0;
-      const active = Number.isFinite(current.lastUpdate);
-      const activity = current.strippingSegments === true ? 'segment filtering'
-        : current.showingAd === true ? 'ad break' : active ? 'no reported ad break' : 'waiting for player report';
-      output.value = [
-        'Twitch Adblock ' + (/^\d+\.\d+\.\d+$/.test(current.version) ? current.version : 'unknown'),
-        'Twitch workers seen: ' + workerCount,
-        'Player activity: ' + activity,
-        'Backup mode: ' + (current.backupMode === 'source' ? 'Source' : '360p'),
-        'Fallback reported: ' + (Boolean(current.backupPlayerType) ? 'yes' : 'no'),
-        'Auto quality: ' + (current.autoQuality === 'off' ? 'off' : 'on'),
-        'CSAI blocking: ' + (current.blockCsaiAdRequests === true ? 'on' : 'off'),
-      ].join('\n');
+    function startAutoQuality() {
+        let lastVideo = null;
+        let lastUrl = '';
+        let busy = false;
+        let done = false;
+        const isAutoQualityOn = () => window.getAutoQuality() === 'on';
+        const setQuality = () => window.vaftSetPreferredQuality();
+        setInterval(async () => {
+            if (busy || isDocumentActuallyHidden()) return;
+            if (!isAutoQualityOn()) return;
+            const video = getPlayerVideoElement();
+            if (video !== lastVideo || location.href !== lastUrl) {
+                lastVideo = video;
+                lastUrl = location.href;
+                done = false;
+            }
+            if (vaftRuntimeStatus.showingAd) { done = false; return; }
+            if (done || !video || video.readyState < 2) return;
+            busy = true;
+            try {
+                done = await setQuality();
+            } catch (error) {
+                done = false;
+                console.debug('[vaft] auto-quality attempt failed', error);
+            } finally {
+                busy = false;
+            }
+        }, 3000);
+        return () => { done = false; };
     }
-    details.addEventListener('toggle', () => { if (details.open) refresh(); });
-    copy.addEventListener('click', async () => {
-      refresh();
-      try {
-        await navigator.clipboard.writeText(output.value);
-        status.textContent = 'Copied.';
-      } catch {
-        output.focus();
-        output.select();
-        status.textContent = 'Copy the selected text.';
-      }
-    });
-    panel.append(output, copy, status);
-    details.append(summary, panel);
-    box.append(details);
-  }
-
-  function ensureAdModeButtons() {
-    if (typeof window.vaftIsDocumentHidden === 'function' && window.vaftIsDocumentHidden()) return;
-    const share = q('[data-a-target="share-button"]');
-    if (!share || typeof window.setAdBackupMode !== 'function') return;
-    const existing = q('#vaft-ad-mode');
-    if (existing) { renderModes(existing); return; }
-    const box = document.createElement('div');
-    box.id = 'vaft-ad-mode';
-    const fr = navigator.language.startsWith('fr');
-    box.innerHTML = `<span>${fr ? 'Pub' : 'Ad'}</span>`
-      + `<button type="button" data-kind="ad" data-mode="360p" title="${fr ? 'Si les flux Source ont la pub : passage au flux 360p' : 'If both Source streams carry the ad: switch to the 360p stream'}">360p</button>`
-      + `<button type="button" data-kind="ad" data-mode="source" title="${fr ? 'Toujours en Source : si les flux Source ont la pub, image figée pendant la pub' : 'Always Source: if both Source streams carry the ad, the picture freezes during the ad'}">Source</button>`
-      + `<span class="vaft-sep">|</span><span>${fr ? 'Qualité' : 'Quality'}</span>`
-      + `<button type="button" data-kind="quality" data-mode="on" title="${fr ? 'Qualité auto 1080p60 activée' : 'Auto 1080p60 quality on'}">Auto</button>`
-      + `<button type="button" data-kind="quality" data-mode="off" title="${fr ? 'Qualité auto désactivée : ne touche pas à ton réglage' : 'Auto quality off: leaves your setting alone'}">Off</button>`;
-    box.addEventListener('click', e => {
-      const btn = e.target.closest('button[data-kind]');
-      if (!btn) return;
-      if (btn.dataset.kind === 'ad') {
-        window.setAdBackupMode?.(btn.dataset.mode);
-      } else if (btn.dataset.kind === 'quality') {
-        if (typeof window.setAutoQuality === 'function') window.setAutoQuality(btn.dataset.mode);
-        else try { localStorage.setItem('vaftAutoQuality', btn.dataset.mode === 'off' ? 'off' : 'on'); } catch {}
-        if (btn.dataset.mode === 'on') done = false;
-      }
-      renderModes(box);
-    });
-    mountDiagnostics(box);
-    share.before(box);
-    renderModes(box);
-  }
-
-  window.addEventListener('storage', (e) => {
-    if (e.key === 'vaftAutoQuality' || e.key === 'adBackupMode') {
-      const box = q('#vaft-ad-mode');
-      if (box) renderModes(box);
-      if (e.key === 'vaftAutoQuality' && e.newValue !== 'off') done = false;
-    }
-  });
-
-  setInterval(ensureAdModeButtons, 1000);
-
-  let busy = false;
-  setInterval(async () => {
-    if (typeof window.vaftIsDocumentHidden === 'function' && window.vaftIsDocumentHidden()) return;
-    if (!isAutoQualityOn()) return;
-    const v = window.vaftGetPlayerVideoElement?.();
-    if (busy || !v) return;
-    if (location.href !== lastUrl) { lastUrl = location.href; done = false; }
-    if (q('.adblock-overlay')?.style.display === 'block') { done = false; return; }
-    if (done || v.readyState < 2) return;
-    busy = true;
-    try {
-      done = await setQuality();
-    } catch (error) {
-      done = false;
-      console.debug('[vaft] auto-quality attempt failed', error);
-    } finally {
-      busy = false;
-    }
-  }, 3000);
 })();

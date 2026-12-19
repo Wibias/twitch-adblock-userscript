@@ -44,12 +44,12 @@ The maintained userscript:
 
 ### Ad fallback mode
 
-A small control is added next to Twitch's Share button:
+The control bar appears beside Twitch's **Share** button. It uses German, French or English based on the browser language. The two settings are independent and wrap as groups when space is limited.
 
 - **360p**: use the 360p backup stream if both Source backup feeds still contain ads.
 - **Source**: never intentionally downscale to 360p. If all Source feeds are tainted, the picture may freeze until the ad window ends.
 
-The setting is stored as `localStorage.adBackupMode` and synchronized between tabs.
+The setting is stored as `localStorage.adBackupMode` and synchronized between tabs. If browser storage is unavailable, the controls still work in the current page.
 
 Console API:
 
@@ -68,7 +68,7 @@ When enabled, VAFT prefers:
 1440p60 > 1080p60 > 1440p > 1080p
 ```
 
-When enabled, the script can select 1440p60 even if playback is already at 1080p, if that tier is offered by the player. Automatic selection does not overwrite the saved Twitch quality preference. Temporary failures are retried.
+When enabled, the script can select 1440p60 even if playback is already at 1080p. It leaves higher resolutions such as 2160p alone. It uses the player API without opening the settings menu or overwriting the saved Twitch quality preference. It retries temporary failures and checks again when Twitch replaces the video, even on the same channel.
 
 Console API:
 
@@ -86,6 +86,10 @@ getAutoQuality()
 - Detects stuck playback and attempts recovery.
 - After returning to a backgrounded tab, catches up excessive live latency with pause/play when needed.
 - Avoids injecting VAFT hooks a second time into a Twitch worker that already carries them.
+
+### Native tab visibility (compatibility option)
+
+To leave Twitch's native visibility events and properties intact, run `localStorage.setItem('vaftNativeVisibility', 'on')` in the Twitch tab and reload. Remove that key and reload to restore the default compatibility mode. The script skips buffering recovery while the actual tab is hidden in either mode.
 
 ## CSAI diagnostics and optional blocking
 
@@ -121,6 +125,10 @@ When enabled, matching Fetch requests reject like a network failure and matching
 
 ## Diagnostics
 
+Open **Diagnostics** beside **Share** for a local summary that updates while open. It includes the current modes, player activity, tracked worker count and CSAI request and blocking counts. **Copy diagnostics** copies only this summary. If the browser denies clipboard access, the text is selected for manual copying. Press Escape to close the panel.
+
+The summary excludes URLs, channel names, request headers and tokens. No telemetry is sent by the userscript. The console API below includes the current channel, so review its output before sharing it.
+
 Run this in the Twitch page console:
 
 ```js
@@ -131,7 +139,7 @@ Example:
 
 ```js
 {
-  version: '37.6.0',
+  version: '37.7.0',
   workerCount: 2,
   backupMode: '360p',
   autoQuality: 'on',
@@ -256,10 +264,11 @@ Compared with the archived VAFT 37.0.0 baseline, this maintained version include
 - Fetch handling supports strings, `Request`, `URL`, `Headers`, and missing `init` values more safely.
 - Malformed PlaybackAccessToken JSON no longer breaks the fetch hook.
 - Worker blob URLs are revoked after construction.
-- Terminated or inactive workers are removed from tracking.
+- Explicitly terminated workers are removed from tracking. A recoverable worker error leaves the message bridge active.
 - Worker-to-page fetch requests time out after 15 seconds instead of leaking forever.
 - Workers already containing VAFT hooks are not injected a second time.
-- Signed/query-string `.m3u8` URLs are accepted.
+- The worker handles signed media playlists and master URLs with or without a query string, including Fetch `Request` and `URL` inputs. If an old rendition is unreachable, the worker can use the newly fetched master.
+- Unchanged playlists retain their original responses. Rewritten playlists preserve the response URL, status and media type while dropping stale byte counts and validators.
 - Missing or mixed-order codec metadata is tolerated.
 - AVC, HEVC, and AV1 are classified explicitly.
 - Same-family backup renditions are preferred before cross-codec fallback.
@@ -279,7 +288,15 @@ Run the regression checks with:
 node check.js
 ```
 
-The suite covers fetch normalization, HLS parsing, codec-family safety, enhanced-segment handling, worker lifecycle behavior, standalone-video targeting/restoration, CSAI Fetch/XHR handling, auto-quality state, and runtime diagnostics.
+The suite covers fetch normalization, generated worker code, HLS parsing, codec-family safety, enhanced-segment handling, worker lifecycle behavior, standalone-video targeting/restoration, CSAI Fetch/XHR handling, auto-quality state, and runtime diagnostics.
+
+With Playwright and its Chromium and Firefox binaries installed, run the browser checks from the repository root. Supply the path to your Playwright installation's `index.mjs`.
+
+```bash
+node check-browser.mjs /path/to/node_modules/playwright/index.mjs chromium firefox
+```
+
+These checks use isolated browser contexts and local responses for Twitch requests. They cover a real Web Worker, channel and player replacement, keyboard controls, tab synchronization, narrow layouts and redacted copying. They do not measure ad delivery on live Twitch streams.
 
 Versioning:
 
@@ -321,11 +338,3 @@ The archived upstream remains the baseline and primary provenance source. Wibias
 Credits: [0rpi](https://github.com/0rpi/twitch-adblock-userscript), [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) and [VideoAdBlockForTwitch](https://github.com/cleanlock/VideoAdBlockForTwitch#credits).
 
 License: [MIT](LICENSE)
-
-### Native tab visibility (compatibility option)
-
-By default, the existing background visibility compatibility mode is kept. To leave Twitch's native visibility events and properties intact, run `localStorage.setItem('vaftNativeVisibility', 'on')` in the Twitch tab and reload. Remove that key and reload to restore the previous mode. The script's buffering monitor skips recovery while the actual tab is hidden in either mode.
-
-### Local diagnostics
-
-Open **Diagnostics** beside the player controls for a short playback summary. Copying is opt-in. The summary contains only the script version, a worker count, playback flags and current modes; it excludes URLs, account/channel names and request headers. No telemetry is sent.
