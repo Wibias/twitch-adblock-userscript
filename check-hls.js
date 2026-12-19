@@ -1,7 +1,6 @@
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 
-// Exercise the actual generated worker, including its injected helpers and message bridge.
 async function createWorker(src, fetch, tokenResponse = () => new Response(null, {status: 503}), clientVersion) {
     let blob, receive, onError;
     const messages = [];

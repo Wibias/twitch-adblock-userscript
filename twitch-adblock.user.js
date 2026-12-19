@@ -1096,7 +1096,6 @@
     }
     function updateAdblockBanner(data) {
         isActivelyStrippingAds = Boolean(data.hasAds && data.isStrippingAdSegments);
-        // The channel page suppresses the notice and uses the worker state directly.
         if (window.self === window.top) return;
         const playerRootDiv = document.querySelector('.video-player');
         if (playerRootDiv != null) {
