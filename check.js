@@ -63,12 +63,82 @@ assert(src.includes('${getFirstM3u8Url.toString()}') || src.includes('getFirstM3
 function applyAdBackupModeLogic(mode, all) {
     return mode === 'source' ? all.filter((x) => x !== 'autoplay') : all;
 }
-const allTypes = ['embed', 'popout', 'autoplay'];
+const allTypes = ['site', 'site-IOS', 'channel_home_live', 'dashboard', 'popout', 'mobile_web', 'embed', 'autoplay'];
 assert.deepStrictEqual(applyAdBackupModeLogic(null, allTypes), allTypes);
 assert.deepStrictEqual(applyAdBackupModeLogic(undefined, allTypes), allTypes);
 assert.deepStrictEqual(applyAdBackupModeLogic('360p', allTypes), allTypes);
-assert.deepStrictEqual(applyAdBackupModeLogic('source', allTypes), ['embed', 'popout']);
+assert.deepStrictEqual(applyAdBackupModeLogic('source', allTypes), ['site', 'site-IOS', 'channel_home_live', 'dashboard', 'popout', 'mobile_web', 'embed']);
 assert(src.includes("localStorage.getItem('adBackupMode')"), 'adBackupMode persistence missing');
+assert(src.includes('// @exclude      *://clips.twitch.tv/*'), 'clips.twitch.tv @exclude missing');
+assert(src.includes('window.getBackupTokensSignedOut'), 'getBackupTokensSignedOut API missing');
+assert(src.includes('window.setBackupTokensSignedOut'), 'setBackupTokensSignedOut API missing');
+assert(src.includes('vaftBackupTokensSignedOut'), 'vaftBackupTokensSignedOut persistence missing');
+
+const resolveScope = new Function(`
+    ${extract('resolveBackupPlayerType')}
+    ${extract('tryEarlyAdRelease')}
+    return { resolveBackupPlayerType, tryEarlyAdRelease };
+`)();
+assert.deepStrictEqual(resolveScope.resolveBackupPlayerType('site'), { playerType: 'site', platform: 'web', isCached: false });
+assert.deepStrictEqual(resolveScope.resolveBackupPlayerType('site-IOS'), { playerType: 'site', platform: 'ios', isCached: false });
+assert.deepStrictEqual(resolveScope.resolveBackupPlayerType('autoplay'), { playerType: 'autoplay', platform: 'android', isCached: false });
+assert.deepStrictEqual(resolveScope.resolveBackupPlayerType('picture-by-picture-CACHED'), { playerType: 'picture-by-picture', platform: 'web', isCached: true });
+
+const earlyPlaylist = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-MEDIA-SEQUENCE:100',
+    '#EXT-X-DATERANGE:ID="stitched-ad",X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"',
+    '#EXTINF:2.000,Amazon',
+    'https://seg.example/ad-1.ts',
+    '#EXTINF:2.000,Amazon',
+    'https://seg.example/ad-2.ts',
+    '#EXT-X-DISCONTINUITY',
+    '#EXTINF:2.000,live',
+    'https://seg.example/live-1.ts',
+    '#EXTINF:2.000,live',
+    'https://seg.example/live-2.ts',
+    '#EXT-X-TWITCH-PREFETCH:https://seg.example/prefetch.ts',
+].join('\n');
+const earlyOut = resolveScope.tryEarlyAdRelease(earlyPlaylist, 2);
+assert.strictEqual(earlyOut.released, true);
+assert.strictEqual(earlyOut.droppedSegments, 2);
+assert(earlyOut.text.includes('#EXT-X-MEDIA-SEQUENCE:102'), 'MEDIA-SEQUENCE must advance by dropped ad segments');
+assert(!earlyOut.text.includes('ad-1.ts') && !earlyOut.text.includes('ad-2.ts'));
+assert(!earlyOut.text.includes('#EXT-X-DATERANGE:'));
+assert(!earlyOut.text.includes('#EXT-X-TWITCH-PREFETCH:'));
+assert(earlyOut.text.includes('live-1.ts') && earlyOut.text.includes('live-2.ts'));
+assert.strictEqual(resolveScope.tryEarlyAdRelease(earlyPlaylist, 3).released, false, 'must wait until enough live segments follow');
+assert.strictEqual(resolveScope.tryEarlyAdRelease('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:5\n#EXTINF:2,live\nhttps://seg.example/a.ts\n#EXTINF:2,live\nhttps://seg.example/b.ts', 2).released, false);
+
+assert(src.includes('scope.PlayerBufferingDelay = 800;'), 'relaxed stall polling delay missing');
+assert(src.includes('scope.PlayerBufferingSameStateCount = 5;'), '4s stall threshold count missing');
+const reloadScope = new Function(`
+    const PlayerReloadCooldownMs = 30000;
+    const PlayerReloadCapWindowMs = 60000;
+    const PlayerReloadMaxPerWindow = 1;
+    let online = true;
+    const navigator = { get onLine() { return online; } };
+    const playerReloadState = { lastReloadAt: 0, windowStartAt: 0, reloadsInWindow: 0, reloadsSuppressed: 0 };
+    ${extract('isNavigatorOffline')}
+    ${extract('isAutoReloadCooldownActive')}
+    ${extract('evaluateAutoReload')}
+    return {
+        state: playerReloadState,
+        setOnline: v => { online = v; },
+        evaluateAutoReload,
+        isAutoReloadCooldownActive,
+    };
+`)();
+assert.deepStrictEqual(reloadScope.evaluateAutoReload(100000), { allowed: true, reason: null });
+reloadScope.state.lastReloadAt = 100000;
+reloadScope.state.reloadsInWindow = 1;
+assert.strictEqual(reloadScope.isAutoReloadCooldownActive(110000), true);
+assert.deepStrictEqual(reloadScope.evaluateAutoReload(110000), { allowed: false, reason: 'cooldown' });
+assert.deepStrictEqual(reloadScope.evaluateAutoReload(135000), { allowed: false, reason: 'cap' });
+assert.deepStrictEqual(reloadScope.evaluateAutoReload(165000), { allowed: true, reason: null });
+reloadScope.setOnline(false);
+assert.deepStrictEqual(reloadScope.evaluateAutoReload(200000), { allowed: false, reason: 'offline' });
 
 // vaftAutoQuality default ON: only 'off' disables.
 function autoQualityDefault(v) { return v === 'off' ? 'off' : 'on'; }

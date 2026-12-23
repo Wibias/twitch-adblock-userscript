@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 
-async function createWorker(src, fetch, tokenResponse = () => new Response(null, {status: 503}), clientVersion) {
+async function createWorker(src, fetch, tokenResponse = () => new Response(null, {status: 503}), clientVersion, extraPage = {}) {
     let blob, receive, onError;
     const messages = [];
     class FixtureURL extends URL {
@@ -25,10 +25,17 @@ async function createWorker(src, fetch, tokenResponse = () => new Response(null,
         URL: FixtureURL, Blob, Worker: FixtureWorker, XMLHttpRequest: FixtureXHR, AbortController,
         AbortSignal, Request, Headers, fetch: tokenResponse, addEventListener() {}, setTimeout() {},
         document: {getElementsByTagName: () => [], querySelector: () => null},
+        ...extraPage,
     };
     page.window = page.self = page;
     vm.runInNewContext(src, page);
     if (clientVersion) page.ClientVersion = clientVersion;
+    if (extraPage.authHeader) {
+        page.AuthorizationHeader = extraPage.authHeader;
+        page.GQLDeviceID = extraPage.deviceId || 'logged-in-device-id';
+        page.ClientIntegrityHeader = 'integrity-secret';
+        page.ClientSession = 'session-secret';
+    }
     new page.Worker('blob:https://www.twitch.tv/fixture');
     const worker = {
         URL, Request, Response, Headers, fetch, setTimeout, clearTimeout,
@@ -37,7 +44,7 @@ async function createWorker(src, fetch, tokenResponse = () => new Response(null,
     };
     worker.self = worker;
     vm.runInNewContext(await blob.text(), worker);
-    return {fetch: worker.fetch, status: page.vaftStatus, reportError: () => onError?.()};
+    return {fetch: worker.fetch, status: page.vaftStatus, page, worker, reportError: () => onError?.()};
 }
 
 const master = 'https://usher.ttvnw.net/api/channel/hls/fixture.m3u8';
@@ -86,7 +93,9 @@ async function runHlsChecks(src) {
     backup.reportError();
     assert.equal(backup.status().workerCount, 1, 'a worker can keep running after an error event');
     assert.equal(await (await backup.fetch(variant)).text(), live, 'clean backup replaces the stitched playlist');
-    assert.equal(backup.status().backupPlayerType, 'embed');
+    assert.equal(backup.status().backupPlayerType, 'site');
+    assert.equal(backup.status().backupTokenMode, 'signed-out');
+    assert.equal(backup.status().pinnedBackupPlayerType, 'site');
     assert.equal(backup.status().strippingSegments, false);
     offerBackup = false;
     assert.doesNotMatch(await (await backup.fetch(variant)).text(), /PREFETCH/);
@@ -164,6 +173,148 @@ async function runHlsChecks(src) {
         assert.equal(fixture.status().strippingSegments, false);
         assert.equal(fixture.status().numStrippedAdSegments, 0);
     }
+
+    for (const [label, frameElement, loc, expectedActive] of [
+        ['top frame on twitch.tv', null, {hostname: 'www.twitch.tv', pathname: '/fixture'}, true],
+        ['clips.twitch.tv top frame', null, {hostname: 'clips.twitch.tv', pathname: '/SomeSlug'}, false],
+        ['hidden twitch.tv helper iframe', {}, {hostname: 'www.twitch.tv', pathname: '/auth'}, false],
+        ['player.twitch.tv embed iframe', {}, {hostname: 'player.twitch.tv', pathname: '/'}, true],
+        ['embed.twitch.tv iframe', {}, {hostname: 'embed.twitch.tv', pathname: '/'}, true],
+        ['twitch.tv /embed/ iframe', {}, {hostname: 'www.twitch.tv', pathname: '/embed/fixture'}, true],
+    ]) {
+        const ctx = {
+            URL, Blob, Worker: class {}, XMLHttpRequest: class {}, AbortController, AbortSignal, Request, Headers,
+            fetch: async () => new Response(), addEventListener() {}, setTimeout() {},
+            document: {getElementsByTagName: () => [], querySelector: () => null},
+            frameElement, location: loc,
+        };
+        ctx.window = ctx.self = ctx;
+        vm.runInNewContext(src, ctx);
+        assert.equal(typeof ctx.twitchAdSolutionsVersion === 'number', expectedActive, label);
+    }
+
+    const gqlCalls = [];
+    const pinFixture = await createWorker(src, async url => {
+        if (url === master) {
+            return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1280x720,CODECS="avc1.42E01E"\n' + variant);
+        }
+        if (url === variant) return new Response(midroll);
+        if (url.includes('token=ios-token')) {
+            return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1280x720,CODECS="avc1.42E01E"\nhttps://video.example.test/ios.m3u8');
+        }
+        if (url === 'https://video.example.test/ios.m3u8') return new Response(live);
+        if (url.includes('token=web-ad-token')) {
+            return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1280x720,CODECS="avc1.42E01E"\nhttps://video.example.test/web-ad.m3u8');
+        }
+        if (url === 'https://video.example.test/web-ad.m3u8') return new Response(midroll);
+        return new Response(null, {status: 404});
+    }, async (url, options) => {
+        const parsed = JSON.parse(options.body);
+        gqlCalls.push({
+            playerType: parsed.variables.playerType,
+            platform: parsed.variables.platform,
+            headers: Object.fromEntries(new Headers(options.headers).entries()),
+        });
+        const token = parsed.variables.platform === 'ios' ? 'ios-token' : 'web-ad-token';
+        return Response.json({data: {streamPlaybackAccessToken: {signature: 'sig', value: token}}});
+    }, 'v-test', {authHeader: 'OAuth secret-user-token', deviceId: 'logged-in-device-id'});
+    pinFixture.worker.PlayerReloadMinimalRequestsTime = 0;
+    await pinFixture.fetch(master);
+    assert.equal(await (await pinFixture.fetch(variant)).text(), live);
+    assert.equal(pinFixture.status().backupPlayerType, 'site-IOS');
+    assert.equal(pinFixture.status().pinnedBackupPlayerType, 'site-IOS');
+    assert.equal(pinFixture.status().backupCooldownCount, 1);
+    assert.equal(pinFixture.status().backupTokenMode, 'signed-out');
+    assert.equal(gqlCalls.length, 2);
+    assert.equal(gqlCalls[0].platform, 'web');
+    assert.equal(gqlCalls[1].playerType, 'site');
+    assert.equal(gqlCalls[1].platform, 'ios');
+    assert.equal(gqlCalls[0].headers['authorization'], undefined);
+    assert.equal(gqlCalls[0].headers['client-integrity'], undefined);
+    assert.equal(gqlCalls[0].headers['client-session-id'], undefined);
+    assert.notEqual(gqlCalls[0].headers['x-device-id'], 'logged-in-device-id');
+    assert.equal(await (await pinFixture.fetch(variant)).text(), live);
+    assert.equal(gqlCalls.length, 2, 'pinned backup cache should satisfy the next poll without extra GQL calls');
+
+    const autoplayFixture = await createWorker(src, async url => {
+        if (url === master) {
+            return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1280x720,CODECS="avc1.42E01E"\n' + variant);
+        }
+        if (url === variant) return new Response(midroll);
+        if (url.includes('token=autoplay-clean')) {
+            return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800,RESOLUTION=640x360,CODECS="avc1.42E01E"\nhttps://video.example.test/autoplay.m3u8');
+        }
+        if (url === 'https://video.example.test/autoplay.m3u8') return new Response(live);
+        return new Response(null, {status: 404});
+    }, async (url, options) => {
+        const parsed = JSON.parse(options.body);
+        if (parsed.variables.playerType === 'autoplay') {
+            return Response.json({data: {streamPlaybackAccessToken: {signature: 'sig', value: 'autoplay-clean'}}});
+        }
+        return new Response(null, {status: 500});
+    });
+    await autoplayFixture.fetch(master);
+    assert.equal(await (await autoplayFixture.fetch(variant)).text(), live);
+    assert.equal(autoplayFixture.status().backupPlayerType, 'autoplay');
+    assert.equal(autoplayFixture.status().pinnedBackupPlayerType, null, 'autoplay must never be pinned');
+
+    const fallbackAuthCalls = [];
+    const signedInFallback = await createWorker(src, async url => {
+        if (url === master) {
+            return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1280x720,CODECS="avc1.42E01E"\n' + variant);
+        }
+        if (url === variant) return new Response(midroll);
+        if (url.includes('token=signed-in-ok')) {
+            return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1280x720,CODECS="avc1.42E01E"\nhttps://video.example.test/signed-in.m3u8');
+        }
+        if (url === 'https://video.example.test/signed-in.m3u8') return new Response(live);
+        return new Response(null, {status: 404});
+    }, async (url, options) => {
+        const headers = Object.fromEntries(new Headers(options.headers).entries());
+        fallbackAuthCalls.push(headers);
+        if (!headers['authorization']) {
+            return Response.json({data: {streamPlaybackAccessToken: null}});
+        }
+        return Response.json({data: {streamPlaybackAccessToken: {signature: 'sig', value: 'signed-in-ok'}}});
+    }, 'v-test', {authHeader: 'OAuth secret-user-token', deviceId: 'logged-in-device-id'});
+    await signedInFallback.fetch(master);
+    assert.equal(await (await signedInFallback.fetch(variant)).text(), live);
+    assert.equal(fallbackAuthCalls.length, 2, 'should try signed-out once then fall back to signed-in');
+    assert.equal(fallbackAuthCalls[0]['authorization'], undefined);
+    assert.equal(fallbackAuthCalls[1]['authorization'], 'OAuth secret-user-token');
+    assert.equal(fallbackAuthCalls[1]['x-device-id'], 'logged-in-device-id');
+    assert.equal(signedInFallback.status().backupTokenMode, 'signed-in');
+    assert.equal(signedInFallback.page.getBackupTokensSignedOut(), true);
+    assert.equal(signedInFallback.page.setBackupTokensSignedOut(false), false);
+    assert.equal(signedInFallback.status().backupTokensSignedOut, false);
+
+    const trailingLiveMidroll = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA-SEQUENCE:40',
+        '#EXT-X-DATERANGE:ID="stitched-ad",X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"',
+        '#EXTINF:2,ad',
+        'https://video.example.test/ad-only.ts',
+        '#EXTINF:2,live',
+        'https://video.example.test/live-a.ts',
+        '#EXTINF:2,live',
+        'https://video.example.test/live-b.ts',
+    ].join('\n');
+    const earlyWorker = await createWorker(src, async url => {
+        if (url === master) {
+            return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1280x720,CODECS="avc1.42E01E"\n' + variant);
+        }
+        if (url === variant) return new Response(trailingLiveMidroll);
+        return new Response(null, {status: 503});
+    });
+    await earlyWorker.fetch(master);
+    const earlyBody = await (await earlyWorker.fetch(variant)).text();
+    assert.match(earlyBody, /#EXT-X-MEDIA-SEQUENCE:41/);
+    assert.doesNotMatch(earlyBody, /ad-only\.ts/);
+    assert.match(earlyBody, /live-a\.ts/);
+    assert.match(earlyBody, /live-b\.ts/);
+    assert.equal(earlyWorker.status().showingAd, false);
+    assert.equal(earlyWorker.status().strippingSegments, false);
+    assert.equal(earlyWorker.status().earlyAdReleases, 1);
 }
 
 module.exports = {runHlsChecks};
