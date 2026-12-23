@@ -23,12 +23,15 @@ Maintainers can run **Prepare draft release** on `main` after its checks pass. T
 ### VAFT core
 
 - Detects Twitch stitched-ad HLS playlists.
-- Tries clean backup player feeds while preserving resolution and codec family where possible.
-- Uses `embed` and `popout` Source feeds first, with optional `autoplay` 360p fallback.
+- Tries clean backup player feeds (`site`, `site-IOS`, `channel_home_live`, `dashboard`, `popout`, `mobile_web`, `embed`) while preserving resolution and codec family where possible, with optional `autoplay` 360p fallback.
+- Tracks per-type failure cooldowns and pins working Source/Mobile backup types per stream session (never pinning `autoplay`).
+- Requests backup playback tokens signed out by default with an isolated worker device ID and automatic per-channel signed-in fallback when a channel requires authentication.
+- Drops trailing ad blocks early (`EarlyAdRelease`) once enough live segments follow and advances `MEDIA-SEQUENCE` accordingly.
 - Strips remaining ad segments when required.
 - Treats AVC, HEVC, and AV1 explicitly instead of assuming every high-quality stream is AVC/HEVC.
 - Never injects the hard-coded AVC blank segment into an HEVC/AV1 playlist.
-- Reloads the player only when necessary, otherwise uses pause/play recovery after ads.
+- Reloads the player only when necessary (with automatic reload cooldown/cap and offline guard), otherwise uses pause/play recovery after ads.
+- Skips hidden Twitch helper iframes and clip pages (`clips.twitch.tv` and `/<channel>/clip/<slug>`).
 
 ### Standalone Twitch ad videos
 
@@ -56,7 +59,12 @@ Console API:
 ```js
 setAdBackupMode('360p')
 setAdBackupMode('source')
+getBackupTokensSignedOut()
+setBackupTokensSignedOut(true)
+setBackupTokensSignedOut(false)
 ```
+
+`setBackupTokensSignedOut` is persisted as `localStorage.vaftBackupTokensSignedOut` (`on` by default) and synchronized across tabs. When signed-out backup tokens are rejected by a channel (for example subscriber-only or restricted streams), VAFT automatically falls back to signed-in backup requests for that stream session.
 
 ### Automatic quality
 
@@ -82,8 +90,10 @@ getAutoQuality()
 
 - Suppresses Twitch ad banner/countdown UI.
 - Uses pause/play after an ad when a full reload is unnecessary.
+- Releases trailing ad blocks early once live segments resume, reducing wait time and avoiding unnecessary reloads.
+- Applies an automatic reload cooldown/cap and pauses recovery while offline (`navigator.onLine === false`) to prevent reload loops.
+- Uses a relaxed ~4s stall threshold before triggering buffering recovery.
 - Reloads after stripped segments or enhanced-codec transitions when required.
-- Detects stuck playback and attempts recovery.
 - After returning to a backgrounded tab, catches up excessive live latency with pause/play when needed.
 - Avoids injecting VAFT hooks a second time into a Twitch worker that already carries them.
 
@@ -139,11 +149,15 @@ Example:
 
 ```js
 {
-  version: '37.7.0',
+  version: '37.8.0',
   workerCount: 2,
   backupMode: '360p',
+  backupTokensSignedOut: true,
   autoQuality: 'on',
   blockCsaiAdRequests: false,
+  offline: false,
+  reloadCooldownActive: false,
+  reloadsSuppressed: 0,
   csai: {
     total: 3,
     blocked: 0,
@@ -158,6 +172,10 @@ Example:
   showingAd: false,
   strippingSegments: false,
   backupPlayerType: null,
+  backupTokenMode: 'signed-out',
+  pinnedBackupPlayerType: 'site',
+  backupCooldownCount: 0,
+  earlyAdReleases: 0,
   lastPlayerReload: 1729200000000,
   numStrippedAdSegments: 0,
   isMidroll: false,
@@ -169,8 +187,12 @@ Fields:
 
 - `workerCount`: currently tracked Twitch workers.
 - `backupMode`: current Source/360p fallback policy.
+- `backupTokensSignedOut`: whether signed-out backup token requests are enabled.
 - `autoQuality`: automatic quality mode.
 - `blockCsaiAdRequests`: whether optional CSAI network blocking is enabled.
+- `offline`: whether the browser currently reports being offline.
+- `reloadCooldownActive`: whether automatic reload cooldown is currently active.
+- `reloadsSuppressed`: count of automatic reloads suppressed by cooldown, cap, or offline guard.
 - `csai.total`: observed `edge.ads.twitch.tv` requests in this page session.
 - `csai.blocked` / `csai.allowed`: observed requests split by action.
 - `csai.fetch` / `csai.xhr`: observed requests split by transport.
@@ -178,7 +200,11 @@ Fields:
 - `channel`: channel reported by the active worker stream state.
 - `showingAd`: whether the worker currently sees an HLS ad window.
 - `strippingSegments`: whether HLS ad segments are currently being stripped.
-- `backupPlayerType`: active backup player type, such as `embed`, `popout`, or `autoplay`.
+- `backupPlayerType`: active backup player type, such as `site`, `site-IOS`, `popout`, or `autoplay`.
+- `backupTokenMode`: auth mode used for the latest backup token (`signed-out` or `signed-in`).
+- `pinnedBackupPlayerType`: Source/Mobile backup type currently pinned for this stream session.
+- `backupCooldownCount`: number of backup player types currently in failure cooldown.
+- `earlyAdReleases`: number of ad blocks released early once live segments resumed.
 - `lastPlayerReload`: timestamp of the most recent VAFT-triggered player reload.
 - `numStrippedAdSegments`: number of stripped ad segments in the current state.
 - `isMidroll`: whether the current worker ad state is a midroll.
