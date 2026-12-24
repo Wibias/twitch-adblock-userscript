@@ -1,5 +1,10 @@
 name: Prepare draft release
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - twitch-adblock.user.js
   workflow_dispatch:
 permissions:
   contents: read
